@@ -95,17 +95,35 @@ vh.on("jamie.magneto.railstatus", function(_, status)
     if not train.free_until then
       train.free_until = vh.ticks() + 80
       train.resting, train.next_trim = false, train.free_until
+      train.refresh_scale = true
       train.status = status
     end
     return
   end
   train.status = status
   if status ~= "loading" and status ~= "incoming" then
+    train.kick = nil
     -- Keep deformation enabled briefly while collision contacts settle.
     local contact = status == "closed" or status == "hit" or status == "partial"
     train.finished = vh.ticks() + (contact and 350 or 0)
     vh.notify(rail_labels[status])
   end
+end)
+
+-- The native side aligns a braced locomotive before requesting a single
+-- car impulse. Consume only the newest direction, never a backlog of hits.
+vh.on("jamie.magneto.railkick", function(_, packet)
+  if not train or not train.sent or train.finished or train.status ~= "strike" or
+      type(packet) ~= "string" or #packet > 96 then return end
+  local key, seq, x, y = packet:match("^([%x]+,[%x]+),([1-6]),([%+%-]?[%d.]+),([%+%-]?[%d.]+)$")
+  if not key or key:lower() ~= car_key then return end
+  seq, x, y = tonumber(seq), tonumber(x), tonumber(y)
+  if seq <= (train.kick_seq or 0) or not x or not y or
+      x < -1.01 or x > 1.01 or y < -1.01 or y > 1.01 then return end
+  local length = math.sqrt(x*x + y*y)
+  if not (length >= 0.99 and length <= 1.01) then return end
+  train.kick_seq = seq
+  train.kick = {x=x/length, y=y/length, received=vh.ticks()}
 end)
 
 local HEIGHTS = {3.0, 5.0, 8.0}
@@ -640,9 +658,31 @@ local function lift_car(dt, now, pressing, pos, drift)
   native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
 end
 
-local function train_hover(dt, now, pos, drift)
+local function train_hover(dt, now, pos, drift, centered)
   if not train.sent then
     lift_car(dt, now, false, pos, drift)
+    return
+  end
+  if train.catch then
+    -- On the very next frame reclaim the car even during the initial
+    -- solver window. Leave the ordinary hard tether available for rebounds.
+    train.catch, train.resting, train.next_trim = nil, false, now
+    lift_car(dt, now, false, pos, drift)
+    return
+  end
+  local kick = train.kick
+  train.kick = nil
+  local apply = kick and centered and lift_locked and train.status == "strike" and
+    not train.finished and now >= kick.received and now-kick.received <= 125
+  if train.status == "strike" and (train.refresh_scale or apply) then
+    train.refresh_scale, last_deform = nil, now
+    native("VEHICLE::_0x900563B76B45FEF7", target, deform_max)
+  end
+  if apply then
+    local speed = math.min(52.0, 1.55 / math.max(dt, 0.001))
+    train.catch, train.resting = true, false
+    native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
+    native("ENTITY::SET_ENTITY_VELOCITY", target, {x=kick.x*speed, y=kick.y*speed, z=0})
     return
   end
   -- No velocity or rotation writes during the first 80 ms of contact.
@@ -927,7 +967,11 @@ vh.on_frame(function()
   end
   local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
   if not pos then release_car() return end
-  follow_aim(anchor, pos, now, false)
+  if train and (train.kick or train.catch or (train.free_until and now < train.free_until)) then
+    anchor.moving = false
+  else
+    follow_aim(anchor, pos, now, false)
+  end
   local drift = math.sqrt((anchor.x-pos.x)^2 + (anchor.y-pos.y)^2 + (anchor.z-pos.z)^2)
   local centered = drift <= 0.50 and (anchor.range ~= nil or pos.z > start_z + 1.35)
   if centered then lift_locked = true end
@@ -937,7 +981,7 @@ vh.on_frame(function()
   update_train(now, request_train, centered)
   if train then
     if pressing then require_press_release = true end
-    train_hover(dt, now, pos, drift)
+    train_hover(dt, now, pos, drift, centered)
     vh.draw.text("MAGNETO  " .. rail_labels[train.status] .. "   R2 throw", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
@@ -968,4 +1012,4 @@ vh.on_unload(function()
   dropped = nil
 end)
 
-vh.log("Magneto 0.2.8 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")
+vh.log("Magneto 0.2.9 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")

@@ -5,7 +5,8 @@ namespace rail {
 constexpr uint64_t freight=0x9C1EF98E53D915CFull; // Kerosene vehicles.txt, freight
 constexpr float impact_speed=67.056f; // 150 mph for each approaching locomotive
 constexpr ULONGLONG staging_ms=420, approach_ms=600;
-constexpr ULONGLONG close_begin_ms=800, closed_ms=1600, squeeze_ms=2100;
+constexpr ULONGLONG free_ms=160, close_begin_ms=1520, closed_ms=2200, squeeze_ms=2700;
+constexpr ULONGLONG first_retry_ms=220, retry_interval_ms=225;
 constexpr float run_up=impact_speed*0.001f*approach_ms;
 constexpr char response[]="jamie.magneto.railstatus";
 
@@ -16,11 +17,15 @@ struct Run {
     Vector3 centre{},side{},mid{};
     Bounds body{};
     std::array<float,2> nose{},panel{},closest{};
-    float vertical=0,health=0;
+    float vertical=0,health=0,deform=0;
     ULONGLONG strike=0;
-    bool measured=false,retry=false,met=false;
+    bool measured=false,retry=false,met=false,rolling=false,parts=false;
+    ULONGLONG last_pass=0;
+    unsigned passes=0,kicks=0,braced=0;
+    int fixed=-1;
+    std::array<float,2> peak{};
     float minimum_gap=1000.0f;
-    unsigned contacts=0,attempts=0,pushed=0;
+    unsigned contacts=0,attempts=0;
     bool retiring=false;
 } run;
 
@@ -187,7 +192,11 @@ void launch(ULONGLONG now) {
     run.contacts=0;
     run.met=false;
     run.minimum_gap=1000.0f;
-    run.pushed=0;
+    run.passes=run.kicks=run.braced=0;
+    run.fixed=-1;
+    run.last_pass=0;
+    run.peak={};
+    run.rolling=run.parts=false;
     run.strike=0;
     run.measured=run.retry=false;
     run.closest.fill(1000.0f);
@@ -231,11 +240,13 @@ void launch(ULONGLONG now) {
     const auto player=PLAYER::PLAYER_PED_ID();
     run.side=heading_axis(run.centre,ENTITY::GET_ENTITY_COORDS(player,TRUE));
     run.health=VEHICLE::GET_VEHICLE_BODY_HEALTH(run.target);
+    run.deform=VEHICLE::_0x67DBA2EBEC606795(run.target);
     for (int i=0;i<2;++i) {
         const auto engine=run.engines[i];
         place(i,run_up);
         ENTITY::SET_ENTITY_VISIBLE(engine,TRUE);
         ENTITY::SET_ENTITY_DYNAMIC(engine,TRUE);
+        VEHICLE::SET_VEHICLE_ACT_AS_IF_HIGH_SPEED_FOR_FRAG_SMASHING(engine,TRUE);
         ENTITY::SET_ENTITY_HAS_GRAVITY(engine,FALSE);
         ENTITY::SET_ENTITY_MAX_SPEED(engine,impact_speed+1.0f);
         ENTITY::FREEZE_ENTITY_POSITION(engine,TRUE);
@@ -247,9 +258,6 @@ void launch(ULONGLONG now) {
     logLine("MagnetoPress: staged two freight locomotives for 150 mph approach");
 }
 
-// Check the world-space front of each actual engine before adjusting it.
-// A contact flag from a side, an early touch or a collision with scenery
-// isn't a nose impact. Don't stop either approach on that flag.
 float nose_depth(int i,Vector3 point) {
     return sign_for(i)*((point.x-run.centre.x)*run.side.x+(point.y-run.centre.y)*run.side.y);
 }
@@ -263,12 +271,14 @@ Vector3 sample(int i) {
     if (std::isfinite(gap)) run.closest[i]=std::min(run.closest[i],gap);
     const float depth=nose_depth(i,point);
     const float off_axis=distance(point,along(run.centre,sign_for(i)*depth));
-    if (depth>=-0.05f && depth<=run.panel[i]+0.65f && off_axis<=0.65f && facing>0.95f &&
-        ENTITY::IS_ENTITY_TOUCHING_ENTITY(run.target,engine))
-        run.contacts|=1u<<i;
+    if (depth>=-0.05f && depth<=run.panel[i]+0.65f && off_axis<=0.65f && facing>0.95f) {
+        if (gap<=0.60f) run.braced|=1u<<i;
+        if (ENTITY::IS_ENTITY_TOUCHING_ENTITY(run.target,engine)) run.contacts|=1u<<i;
+    }
     return point;
 }
 void sample_pair() {
+    run.braced=0;
     const auto a=sample(0);
     const auto b=sample(1);
     const float gap=distance(a,b);
@@ -283,7 +293,7 @@ void sample_pair() {
     if (ENTITY::IS_ENTITY_TOUCHING_ENTITY(run.engines[0],run.engines[1])) run.met=true;
 }
 float initial_depth(int i) {
-    return std::min((run.pushed & (1u<<i)) ? 0.56f : 0.36f,run.panel[i]*0.40f);
+    return std::min(0.36f,run.panel[i]*0.40f);
 }
 void close_press(ULONGLONG elapsed,Entity player) {
     // After the two high-speed impacts, close both jaws to exactly the
@@ -313,6 +323,59 @@ void ram(Entity player,float clearance) {
         drive(i,player,impact_speed);
     }
 }
+
+// Record the game's actual motion before any corrections. A velocity request
+// can be ignored on an off-track engine, even when its nose touches the car.
+void measure_speed() {
+    for (int i=0;i<2;++i) {
+        const float speed=ENTITY::GET_ENTITY_SPEED(run.engines[i]);
+        if (std::isfinite(speed)) run.peak[i]=std::max(run.peak[i],speed);
+    }
+}
+void alternate_impact(Entity player) {
+    // After a two-sided strike, brace one train and let the car itself
+    // carry momentum into it. Lua owns car velocity, including the catch.
+    const int hitter=(run.passes-2)%2;
+    const int brace=1-hitter;
+    const auto stop=run.engines[brace];
+    place(brace,0.045f);
+    drive(brace,player,0);
+    ENTITY::FREEZE_ENTITY_POSITION(stop,TRUE);
+    run.fixed=brace;
+    place(hitter,1.0f);
+    ENTITY::FREEZE_ENTITY_POSITION(run.engines[hitter],FALSE);
+    PHYSICS::ACTIVATE_PHYSICS(run.engines[hitter]);
+    drive(hitter,player,impact_speed);
+    if (run.contacts!=3 || !(run.braced & (1u<<brace))) return;
+    char packet[104];
+    std::snprintf(packet,sizeof(packet),"\"%016llx,%016llx,%u,%.6f,%.6f\"",
+                  run.target.a,run.target.b,run.passes,
+                  sign_for(brace)*run.side.x,sign_for(brace)*run.side.y);
+    if (eventEmit("jamie.magneto.railkick",packet)) ++run.kicks;
+}
+void release_brace() {
+    if (run.fixed<0) return;
+    const auto stop=run.engines[run.fixed];
+    run.fixed=-1;
+    ENTITY::FREEZE_ENTITY_POSITION(stop,FALSE);
+    PHYSICS::ACTIVATE_PHYSICS(stop);
+}
+void crush_parts() {
+    // Only the selected vehicle after two confirmed, aligned impacts.
+    // Use real breakable components. No body-health or engine-health edits.
+    if (run.parts || run.contacts!=3) return;
+    run.parts=true;
+    const auto car=run.target;
+    if (VEHICLE::GET_NUMBER_OF_VEHICLE_DOORS(car)<2) return;
+    for (int i=0;i<2;++i) {
+        if (VEHICLE::IS_VEHICLE_WINDOW_INTACT(car,i))
+            vh::invoke<void>(0x6E20D1C36CF323AEull,car,i); // SMASH_VEHICLE_WINDOW
+        if (!VEHICLE::_IS_VEHICLE_DOOR_BROKEN(car,i)) {
+            VEHICLE::SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF(car,i,TRUE);
+            VEHICLE::SET_VEHICLE_DOOR_BROKEN(car,i,FALSE); // detach, keep debris
+        }
+    }
+}
 void tick(ULONGLONG now) {
     if (run.retiring) { remove_pair(); return; }
     if (!run.target.valid()) {
@@ -334,63 +397,85 @@ void tick(ULONGLONG now) {
         }
         return;
     }
-    if (elapsed<staging_ms+approach_ms) {
-        const float gap=impact_speed*0.001f*static_cast<float>(staging_ms+approach_ms-elapsed);
-        // Guide the visible run-up. Do not let a track constraint, a pole
-        // or a slow frame stop one locomotive outside the impact zone.
+    constexpr auto arrive=staging_ms+approach_ms;
+    if (elapsed<arrive-free_ms) {
+        const float gap=impact_speed*0.001f*static_cast<float>(arrive-elapsed);
         for (int i=0;i<2;++i) {
-            // Restore solid bodies a couple of frames before the ram.
-            ENTITY::SET_ENTITY_COLLISION(run.engines[i],gap<7.0f,TRUE,FALSE);
+            ENTITY::SET_ENTITY_COLLISION(run.engines[i],FALSE,TRUE,FALSE);
             place(i,gap);
         }
         return;
     }
+    // The last ~10.7 m are a physical run-up. Never teleport a moving
+    // locomotive back to a nominal contact point after a real hit.
     if (!run.strike) {
-        // Always give the solver a full tick from just outside both panels.
-        // At 20 fps a free-running engine can otherwise skip over 3 metres.
+        if (run.rolling) {
+            measure_speed();
+            sample_pair();
+        }
+        if (elapsed<arrive && !run.contacts) {
+            if (!run.rolling) {
+                run.rolling=true;
+                ram(player,impact_speed*0.001f*static_cast<float>(arrive-elapsed));
+            } else {
+                for (int i=0;i<2;++i) drive(i,player,impact_speed);
+            }
+            return;
+        }
         run.strike=now;
         notify("strike");
-        ram(player,0.18f);
+        // Low frame rates, a pole or an off-track constraint may have
+        // prevented one or both engines reaching the target.
+        if (!run.contacts) ram(player,0.18f);
+        else for (int i=0;i<2;++i) drive(i,player,impact_speed);
         return;
     }
     const ULONGLONG contact_ms=now-run.strike;
     sample_pair();
     if (contact_ms>=squeeze_ms) {
         const float health=VEHICLE::GET_VEHICLE_BODY_HEALTH(run.target);
-        char message[248];
+        const float deform=VEHICLE::_0x67DBA2EBEC606795(run.target);
+        char message[340];
         std::snprintf(message,sizeof(message),
-            "MagnetoPress: rail nose contacts %u/2, closest %.2f/%.2f m, nose gap %.3f m, trains touched %s, retry %u, held body %.3f -> %.3f",
+            "MagnetoPress: rail nose contacts %u/2, closest %.2f/%.2f m, nose gap %.3f m, trains touched %s, approach %.1f/%.1f m/s, retries %u, kicks %u, held body %.3f -> %.3f, deformation %.4f -> %.4f",
             (run.contacts&1u)+(run.contacts>>1),run.closest[0],run.closest[1],run.minimum_gap,
-            run.met ? "yes" : "no",run.retry?1u:0u,run.health,health);
+            run.met ? "yes" : "no",run.peak[0],run.peak[1],run.passes,run.kicks,
+            run.health,health,run.deform,deform);
         logLine(message);
         finish(run.contacts==3 ? (run.met ? "closed" : "hit") : (run.contacts ? "partial" : "miss"));
         return;
     }
-    if (contact_ms>close_begin_ms) {
+    if (contact_ms>=close_begin_ms) {
+        release_brace();
+        crush_parts();
         close_press(contact_ms,player);
         return;
     }
-    if (!run.retry && run.contacts!=3 && contact_ms>=380) {
-        run.retry=true;
-        ram(player,0.05f);
-        return;
+    // A two-sided touch is not a measurement of deformation. On the test
+    // car the first hit only moved normalized body health from .995 to .994.
+    // Space follow-ups from the last real pass so slow frames can't pile up
+    // multiple launches or skip a narrow window. Leave time for the catch.
+    if (run.passes<5 && contact_ms+130<close_begin_ms &&
+        contact_ms>=(run.retry ? run.last_pass+retry_interval_ms : first_retry_ms)) {
+        const auto health=VEHICLE::GET_VEHICLE_BODY_HEALTH(run.target);
+        if (run.contacts!=3 || (run.health-health<0.55f && !(run.health>=0.15f && health<0.10f))) {
+            release_brace();
+            run.retry=true;
+            ++run.passes;
+            run.last_pass=contact_ms;
+            if (run.passes==1) ram(player,0.85f);
+            else alternate_impact(player);
+            return;
+        }
     }
-    // If one nose bounced off a corner or the rail vehicle is constrained,
-    // let that engine take a separate short run while the opposite side
-    // braces the car. Keep both visible, never replace a missed contact
-    // with a synthetic health change.
-    const int next=contact_ms>=760 ? 1 : (contact_ms>=545 ? 0 : -1);
-    if (next>=0 && ((run.pushed|run.contacts)&(1u<<next))==0) {
-        run.pushed|=1u<<next;
-        place(1-next,0.0f);
-        drive(1-next,player,0);
-        place(next,0.12f);
-        drive(next,player,impact_speed);
-        return;
-    }
-    // Keep the engines on the car for a second. Correct bounce and
-    // over-travel, but leave real contacts to the solver whenever possible.
-    const float fraction=std::min(1.0f,static_cast<float>(contact_ms)/800.0f);
+    // Don't move a braced contact under the vehicle while Lua is giving
+    // the target its one-frame impulse. Correct runaway engines promptly.
+    const auto age=contact_ms-run.last_pass;
+    if (run.passes>=2 && age<90 &&
+        distance(ENTITY::GET_ENTITY_COORDS(run.engines[0],TRUE),position(0,0))<1.8f &&
+        distance(ENTITY::GET_ENTITY_COORDS(run.engines[1],TRUE),position(1,0))<1.8f) return;
+    release_brace();
+    const float fraction=static_cast<float>(contact_ms)/close_begin_ms;
     for (int i=0;i<2;++i) {
         const float squeeze=initial_depth(i)*fraction;
         const auto engine=run.engines[i];
@@ -399,7 +484,7 @@ void tick(ULONGLONG now) {
         if (distance(actual,position(i,-squeeze))>0.12f ||
             -sign_for(i)*(dir.x*run.side.x+dir.y*run.side.y)<0.99f)
             place(i,-squeeze);
-        drive(i,player,run.contacts&(1u<<i) ? 1.2f : 5.0f);
+        drive(i,player,run.contacts&(1u<<i) ? 3.0f : 8.0f);
     }
 }
 void shutdown() {

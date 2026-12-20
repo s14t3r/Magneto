@@ -507,6 +507,78 @@ frame(9000)
 assert(count_calls(train)==2)
 ''')
 
+# An aligned locomotive can request one bounded impulse per sequence number.
+# It must survive that frame's hover control and be caught on the next frame.
+lua = load_mod(53)
+lua.execute(r'''
+hotkeys.F18()
+aim_entity=car
+pad_state={lt=1}
+local rail=hooks["jamie.magneto.railstatus"]
+local kick=hooks["jamie.magneto.railkick"]
+local velocity="ENTITY::SET_ENTITY_VELOCITY"
+local scale="VEHICLE::_0x900563B76B45FEF7"
+rail(nil,"ready")
+frame(100)
+local key=last_call("jamie.magneto.held").args[1]
+car.z=5
+pad_state.down=true
+frame(200)
+local writes=count_calls(velocity)
+kick(nil,key..",1,1.0,0") -- sent but no strike yet
+frame(210)
+assert(count_calls(velocity)==writes)
+rail(nil,"strike")
+kick(nil,nil)
+kick(nil,"0000000000000000,0000000000000000,1,1,0")
+for _,bad in ipairs({"0,1,0","7,1,0","1,0,0","1,1,1","1,nan,0","1,1..0,0","1,1,0junk"}) do
+  kick(nil,key..","..bad)
+end
+frame(220)
+assert(count_calls(velocity)==writes)
+local boosts=count_calls(scale)
+car.deformation=1
+kick(nil,key..",1,+0.600000,-0.800000")
+kick(nil,key..",1,-1,0") -- duplicate cannot replace a pending direction
+frame(270)
+local v=last_call(velocity).args[2]
+assert(count_calls(velocity)==writes+1 and math.abs(v.x-18.6)<0.001 and math.abs(v.y+24.8)<0.001 and v.z==0)
+assert(count_calls(scale)==boosts+1 and car.deformation==53 and store.deform_max==53)
+car.x=13.55
+kick(nil,key..",1,1,0")
+frame(285) -- catch immediately, even within the first 80 ms
+assert(car.x==12 and last_call(velocity).args[2].x==0)
+kick(nil,key..",2,-1,0")
+frame(301)
+assert(last_call(velocity).args[2].x==-52)
+frame(317)
+assert(last_call(velocity).args[2].x==0)
+boosts=count_calls(scale)
+kick(nil,key..",1,1,0")
+frame(333)
+kick(nil,key..",3,1,0")
+frame(460) -- stale
+kick(nil,key..",3,1,0")
+frame(476)
+car.x=12.7
+kick(nil,key..",4,1,0")
+frame(492) -- target out of centre
+car.x=12
+frame(508)
+assert(count_calls(scale)==boosts)
+kick(nil,key..",5,0,1")
+frame(524)
+assert(last_call(velocity).args[2].y==52)
+frame(540)
+kick(nil,key..",6,1,0")
+rail(nil,"closed")
+frame(556)
+kick(nil,key..",6,1,0")
+frame(572)
+assert(count_calls(scale)==boosts+1 and last_call(velocity).args[2].x==0)
+assert(count_calls("jamie.magneto.press")==0)
+''')
+
 for outcome, contacts in [("hit", "2/2"), ("partial", "1/2"), ("miss", "0/2"), ("closed", "Noses touched")]:
     lua = load_mod()
     lua.globals().outcome = outcome
@@ -570,6 +642,10 @@ pad_state.down=true
 frame(300)
 assert(last_call("jamie.magneto.press").args[1]=="off")
 assert(count_calls(train)==1 and car.deformation==48)
+local kick=hooks["jamie.magneto.railkick"]
+local key=last_call("jamie.magneto.held").args[1]
+rail(nil,"strike")
+kick(nil,key..",1,1,0")
 pad_state.rb=false
 if exit_case=="release" then pad_state.lt=0; frame(400)
 elseif exit_case=="toggle" then hotkeys.F18()
@@ -583,6 +659,10 @@ else frame(3300) end
 assert(count_calls(train)==2 and last_call(train).args[1]=="off")
 assert(car.deformation==1 and car.gravity and car.collision)
 rail(nil,"hit") -- stale reply can't re-arm
+kick(nil,key..",2,1,0")
+for _,call in ipairs(calls) do
+  if call.name=="ENTITY::SET_ENTITY_VELOCITY" then assert(call.args[2].x==0) end
+end
 assert(car.deformation==1)
 ''')
 
@@ -618,6 +698,10 @@ pad_state.rt=0
 pad_state.rb=attack=="jaw"
 pad_state.down=attack=="rail"
 frame(300)
+if attack=="rail" then
+  hooks["jamie.magneto.railstatus"](nil,"strike")
+  hooks["jamie.magneto.railkick"](nil,last_call("jamie.magneto.held").args[1]..",1,0,1")
+end
 camera_rot={x=math.pi/6,y=0,z=math.pi/2}
 pad_state.rt=1
 pad_state.rb,pad_state.down=true,true
@@ -673,7 +757,7 @@ assert(first==38 and math.abs(0.03*(first+second)-1.60)<0.001)
 frame(270)
 assert(last_call("ENTITY::SET_ENTITY_VELOCITY").args[2].x==0)
 ''')
-print("Magneto hold, pressure, 300 mph throw, train controls, heartbeat, cooldown and cleanup checks passed")
+print("Magneto hold, pressure, 300 mph throw, train controls, one-frame kicks, heartbeat, cooldown and cleanup checks passed")
 
 lua = load_mod()
 lua.execute(r'''

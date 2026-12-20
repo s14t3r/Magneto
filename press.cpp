@@ -485,7 +485,7 @@ void script_main() {
     const bool peds=trains && eventSubscribe(module,"jamie.magneto.pedfx",ped_impact::on_request,nullptr);
     unloadHandlerRegister(module, [] { ped_damage::shutdown(); group::shutdown(); rail::shutdown(); cleanup(); });
     if (!peds || !ped_damage::start(module)) logLine("MagnetoPress: ped finish unavailable on this build");
-    logLine("MagnetoPress 0.2.8 started");
+    logLine("MagnetoPress 0.2.9 started");
     ULONGLONG last_status = 0;
     for (;;) {
         const auto now = GetTickCount64();

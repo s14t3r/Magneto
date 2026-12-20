@@ -4,14 +4,14 @@ Lift, move and crush vehicles in GTA VI story mode. Hold a car in your
 crosshair, throw it down the road or send two freight trains at it. Group
 mode lifts nearby vehicles together. Ped mode targets individual NPCs.
 
-**Version 0.2.8 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
+**Version 0.2.9 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
 
-[Download Magneto 0.2.8 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.8/Magneto-v0.2.8-win64.zip)
+[Download Magneto 0.2.9 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.9/Magneto-v0.2.9-win64.zip)
 
 ## Install
 
 1. Set up [ViceHook](https://github.com/0x000NULL/vicehook) with ViceLua enabled.
-2. Download **Magneto-v0.2.8-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
+2. Download **Magneto-v0.2.9-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
    Extract it into the game root so its `mods` folder merges with yours.
    Back up any edits to `ped_effects.ini` before updating.
 3. Launch story mode. If the game is already running, **Insert** reloads
@@ -60,14 +60,20 @@ to lift and add the middle mouse button to crush.
    **L1 / LB + D-pad Left**. Leave Group and Ped modes off.
 2. Hold **L2 / LT** until the car lifts and settles. Tap **D-pad Down**
    once without holding L1 / LB. Keep aiming steadily for about four seconds.
-3. Two trains approach from opposite sides at up to 150 mph each. After
-   impact they close on the car's centre and hold for half a second.
+3. Two trains approach from opposite sides at a requested 150 mph each.
+   The game controls their final run. A miss or weak hit can trigger up
+   to five more strikes. The trains take turns bracing the car as it is
+   driven against their noses, then close on its centre for half a second.
    Release aim to cancel. There is a four-second cooldown.
 
 **Train contacts 2/2** means each train hit the car. **Noses touched**
 also confirms that the game registered the trains touching each other at
 the car's centre. Some vehicles keep a gap between the trains even when
-both hit. Check `mods/ViceHook.log` for the measured gap and body health.
+both hit. After both trains hit the target, the final squeeze can also
+shatter the front side windows and knock both front doors off.
+The mod leaves body health to the collision simulation. Search
+`mods/ViceHook.log` for `rail nose contacts` to see approach speeds in m/s,
+retries, requested car impulses, the gap, body health and deformation.
 
 ### Modes and settings
 
@@ -95,7 +101,7 @@ Group mode always uses the fixed height. Opening settings drops the target.
 ### Troubleshooting
 
 - **Waiting for the plugin** — Check the file layout and look for
-  `MagnetoPress 0.2.8 started` in `mods/ViceHook.log`.
+  `MagnetoPress 0.2.9 started` in `mods/ViceHook.log`.
 - **The pistol still fires** — If using Kerosene, turn off **World →
   Restricted Areas → Use Weapons**. Magneto leaves your ammunition alone.
 - **Missing ped effects** — Check `ped_effects.ini` is installed and look

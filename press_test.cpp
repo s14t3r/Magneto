@@ -19,7 +19,7 @@ int created = 0, deleted = 0, fail_at = 0, ray_calls = 0;
 uint64_t model_key = 0;
 Vector3 model_lo{}, model_hi{};
 std::string impact, aimhit;
-std::string railstatus;
+std::string railstatus, railkick;
 std::string groupstatus, groupholds, pedresult;
 ULONGLONG simulated_ms=0;
 ULONGLONG ticks() { return simulated_ms ? simulated_ms : GetTickCount64(); }
@@ -40,6 +40,10 @@ Vector3 fx_location{}, finish_location{};
 float fx_scale=0;
 int locomotives=0, refuse_engine=0;
 unsigned train_touches=0;
+float body_health=1.0f;
+int door_count=4;
+unsigned windows=0, broken_doors=0, allowed_doors=0, door_queries=0, kick_events=0;
+unsigned missing_windows=0, missing_doors=0;
 bool noses_touch=false;
 unsigned player_exclusions=0;
 bool frozen[16]{}, visible[16]{}, delay_delete=false;
@@ -153,6 +157,48 @@ uint64_t* call() {
             player_exclusions|=1u<<(args[0]-12);
         }
         break;
+    case 0x5ACC207E04945AEFull: { // GET_ENTITY_SPEED
+        assert(args[0]==12 || args[0]==13);
+        const auto v=velocity[args[0]];
+        const float speed=frozen[args[0]] ? 0.0f : std::hypot(v.x,v.y,v.z);
+        std::memcpy(result,&speed,sizeof(speed));
+        break;
+    }
+    case 0x81CC3E91BDEEC47Aull: // GET_VEHICLE_BODY_HEALTH
+        std::memcpy(result,&body_health,sizeof(body_health));
+        break;
+    case 0x0D73985FAA33551Bull: // SET_VEHICLE_BODY_HEALTH
+    case 0x74B9AB107423A466ull: // SET_VEHICLE_ENGINE_HEALTH
+        assert(false && "Train impacts must not force vehicle health");
+        break;
+    case 0x187C68171888220Cull: // GET_NUMBER_OF_VEHICLE_DOORS
+        assert(args[0]==2 && args[1]==0);
+        ++door_queries;
+        result[0]=static_cast<uint64_t>(door_count);
+        break;
+    case 0xC1FA4ED3F186EF59ull: // IS_VEHICLE_WINDOW_INTACT
+        assert(args[0]==2 && args[1]==0 && door_count>=2 && args[2]<2);
+        result[0]=((windows|missing_windows)&(1u<<args[2]))==0;
+        break;
+    case 0x6E20D1C36CF323AEull: // SMASH_VEHICLE_WINDOW
+        assert(args[0]==2 && args[1]==0 && door_count>=2 && args[2]<2);
+        assert(!((windows|missing_windows)&(1u<<args[2])));
+        windows|=1u<<args[2];
+        break;
+    case 0xFD52CBFD168644A9ull: // _IS_VEHICLE_DOOR_BROKEN
+        assert(args[0]==2 && args[1]==0 && door_count>=2 && args[2]<2);
+        result[0]=((broken_doors|missing_doors)&(1u<<args[2]))!=0;
+        break;
+    case 0xBDD07FB3F7E04629ull: // SET_DOOR_ALLOWED_TO_BE_BROKEN_OFF
+        assert(args[0]==2 && args[1]==0 && door_count>=2 && args[2]<2 && args[3]);
+        assert(!((allowed_doors|missing_doors)&(1u<<args[2])));
+        allowed_doors|=1u<<args[2];
+        break;
+    case 0x5E39287F699930DFull: // SET_VEHICLE_DOOR_BROKEN
+        assert(args[0]==2 && args[1]==0 && door_count>=2 && args[2]<2 && !args[3]);
+        assert((allowed_doors&(1u<<args[2])) && !(broken_doors&(1u<<args[2])));
+        broken_doors|=1u<<args[2];
+        break;
     case 0x3E120E8B03F73707ull: result[0]=group_scene && args[0]==0x9C1EF98E53D915CFull; break;
     case 0xB3C37BDC65DCFB59ull:
         if (args[0]==2 && (args[2]==12 || args[2]==13))
@@ -245,6 +291,10 @@ BOOL spawn_loco(uint64_t key, Vector3 pos, float yaw, Vehicle* out) {
     return TRUE;
 }
 BOOL emit(const char* name, const char* json) {
+    if (!std::strcmp(name,"jamie.magneto.railkick")) {
+        railkick=json;
+        ++kick_events;
+    }
     if (!std::strcmp(name,"jamie.magneto.pedresult")) pedresult=json;
     if (!std::strcmp(name,"jamie.magneto.groupstatus")) groupstatus=json;
     if (!std::strcmp(name,"jamie.magneto.groupholds")) groupholds=json;
@@ -653,13 +703,21 @@ int main() {
     std::puts("MagnetoPress pressure, impacts, parked reuse, deferred deletion and partial-spawn cleanup checks passed");
     const auto key="\"0000000000000002,0000000000000000\"";
     auto call_pair=[&]() {
+        test::body_health=1.0f;
+        test::windows=test::broken_doors=test::allowed_doors=test::door_queries=test::kick_events=0;
+        test::missing_windows=test::missing_doors=0;
+        test::door_count=4;
+        test::railkick.clear();
         rail::on_held("",key,nullptr);
         rail::on_request("",key,nullptr);
         rail::tick(GetTickCount64());
     };
     const auto impact_at=rail::staging_ms+rail::approach_ms;
     const auto end_at=impact_at+rail::squeeze_ms;
-    static_assert(rail::squeeze_ms==1600+500);
+    constexpr auto closing=rail::close_begin_ms, closed=rail::closed_ms;
+    constexpr auto first_retry=rail::first_retry_ms, interval=rail::retry_interval_ms;
+    static_assert(closing==1520 && closed==2200 && rail::squeeze_ms==closed+500);
+    static_assert(rail::free_ms==160 && first_retry==220 && interval==225);
     auto tick_at=[](ULONGLONG elapsed) {
         assert(rail::run.target.valid());
         rail::run.beat=rail::run.started+elapsed;
@@ -672,6 +730,12 @@ int main() {
             assert(!test::alive[h] && !test::collision[h] && !test::visible[h]);
             assert(rail::distance(test::velocity[h],{})==0);
         }
+    };
+    auto no_breakage=[]() {
+        assert(!test::windows && !test::broken_doors && !test::allowed_doors);
+    };
+    auto no_kicks=[]() {
+        assert(!rail::run.kicks && !test::kick_events && test::railkick.empty());
     };
     auto check_ram=[](float clearance) {
         for (int i=0;i<2;++i) {
@@ -686,6 +750,38 @@ int main() {
             assert(v.x*f.x+v.y*f.y>67.055f);
             assert((panel.x-front.x)*v.x+(panel.y-front.y)*v.y>0);
         }
+    };
+    auto check_alternate=[](unsigned pass) {
+        assert(pass>=2 && rail::run.passes==pass);
+        const int hitter=static_cast<int>((pass-2)%2);
+        for (int i=0;i<2;++i) {
+            const int h=12+i;
+            const bool moving=i==hitter;
+            assert(test::collision[h] && test::visible[h] && test::frozen[h]==!moving);
+            const auto front=test::offset(h,{0,rail::run.nose[i],rail::run.vertical});
+            const auto panel=rail::along(rail::run.centre,rail::sign_for(i)*rail::run.panel[i]);
+            const auto gap=rail::distance(front,panel);
+            assert(std::abs(gap-(moving ? 1.0f : 0.045f))<0.001f);
+            const auto f=test::forward(h), v=test::velocity[h];
+            assert((panel.x-front.x)*f.x+(panel.y-front.y)*f.y>gap-0.001f);
+            assert(std::abs(rail::distance(v,{})-(moving ? 67.056f : 0.0f))<0.001f);
+            if (moving) assert(v.x*f.x+v.y*f.y>67.055f);
+        }
+    };
+    auto check_kick=[](unsigned pass,unsigned expected) {
+        assert(test::kick_events==expected && rail::run.kicks==expected);
+        assert(rail::run.contacts==3 && pass>=2);
+        const int brace=1-static_cast<int>((pass-2)%2);
+        assert((rail::run.braced&(1u<<brace)) && test::frozen[12+brace]);
+        Entity target{};
+        unsigned number=0;
+        float x=0,y=0;
+        char quote=0;
+        assert(sscanf_s(test::railkick.c_str(),"\"%16llx,%16llx,%u,%f,%f%c",
+                        &target.a,&target.b,&number,&x,&y,&quote,1u)==6);
+        assert(quote=='"' && target==rail::run.target && number==pass);
+        const auto f=test::forward(12+brace);
+        assert(std::abs(x+f.x)<0.00001f && std::abs(y+f.y)<0.00001f);
     };
     // Measure from the actual body centre and each engine's world transform,
     // independent of the code that calculates its commanded position.
@@ -737,24 +833,33 @@ int main() {
     test::noses_touch=true; // An early native touch far from the centre is insufficient.
     tick_at(impact_at+16);
     assert(rail::run.contacts==3 && !rail::run.met);
+    assert(rail::run.health==1.0f);
+    test::body_health=0.35f; // Both noses connected and the body took a severe hit.
     test::noses_touch=false;
     test::train_touches=0; // A transient solver contact still counts after a bounce.
-    tick_at(impact_at+800);
+    tick_at(impact_at+first_retry);
+    assert(!rail::run.retry && !rail::run.passes);
+    tick_at(impact_at+closing-1);
+    no_breakage();
+    tick_at(impact_at+closing);
+    assert(test::door_queries==1 && test::broken_doors==3 && test::windows==3);
     float last_gap=check_noses(false);
     assert(last_gap>0.1f);
-    for (ULONGLONG dt=840;dt<1600;dt+=40) {
+    for (ULONGLONG dt=closing+20;dt<closed;dt+=20) {
         tick_at(impact_at+dt);
         const float gap=check_noses(false);
         assert(gap<=last_gap+0.001f && !rail::run.met);
-        if (dt==1200) assert(gap>0.1f && gap<3.5f);
+        if (dt==(closing+closed)/2) assert(gap>0.1f && gap<3.5f);
         last_gap=gap;
     }
-    tick_at(impact_at+1600);
+    tick_at(impact_at+closed);
     check_noses(true);
-    tick_at(impact_at+1850);
+    tick_at(impact_at+closed+250);
     check_noses(true);
     tick_at(end_at-1);
     assert(test::railstatus=="\"strike\"" && !rail::run.retry);
+    no_kicks();
+    assert(!rail::run.passes && test::door_queries==1);
     check_noses(true);
     assert(!rail::run.met && rail::run.minimum_gap<0.001f); // Zero gap alone is not a native contact.
     tick_at(end_at);
@@ -772,19 +877,28 @@ int main() {
     rail::on_request("","\"off\"",nullptr);
     rail::tick(GetTickCount64());
     assert(test::railstatus=="\"cancelled\"" && !test::alive[12] && !test::alive[13]);
+    no_breakage();
+    no_kicks();
     rail::run={};
     call_pair();
     rail::tick(rail::run.beat+600);
     assert(test::railstatus=="\"cancelled\"" && !test::alive[12] && !test::alive[13]);
+    no_breakage();
+    no_kicks();
     rail::run={};
     call_pair();
     tick_at(impact_at);
     test::train_touches=1;
     tick_at(impact_at+20);
     assert(rail::run.contacts==1);
-    tick_at(impact_at+380);
-    assert(rail::run.retry);
-    check_ram(0.05f);
+    test::body_health=0.35f; // A missing contact still warrants a retry.
+    tick_at(impact_at+first_retry);
+    assert(rail::run.retry && rail::run.passes==1);
+    check_ram(0.85f);
+    tick_at(impact_at+closing);
+    no_breakage();
+    no_kicks();
+    assert(!test::door_queries);
     tick_at(end_at);
     assert(test::railstatus=="\"partial\"");
     cleaned();
@@ -806,26 +920,139 @@ int main() {
     assert(rail::distance(test::positions[13],rail::position(1,0))<0.05f);
     assert(test::forward(12).y>0.99f);
     test::train_touches=0;
-    tick_at(impact_at+379);
+    tick_at(impact_at+first_retry-1);
     assert(!rail::run.retry);
-    tick_at(impact_at+380);
-    assert(rail::run.retry);
-    check_ram(0.05f);
-    tick_at(impact_at+545);
-    assert(std::abs(rail::distance(test::velocity[12],{})-67.056f)<0.001f);
-    tick_at(impact_at+760);
-    assert(std::abs(rail::distance(test::velocity[13],{})-67.056f)<0.001f);
-    tick_at(impact_at+800);
-    assert(std::abs(rail::distance(test::velocity[13],{})-5.0f)<0.001f);
+    tick_at(impact_at+first_retry);
+    assert(rail::run.retry && rail::run.passes==1);
+    check_ram(0.85f);
+    for (unsigned pass=2;pass<=5;++pass) {
+        const auto when=impact_at+first_retry+(pass-1)*interval;
+        tick_at(when-1);
+        assert(rail::run.passes==pass-1);
+        tick_at(when);
+        check_alternate(pass);
+        no_kicks();
+        tick_at(when+89);
+        check_alternate(pass);
+        tick_at(when+90);
+        assert(!test::frozen[12] && !test::frozen[13]);
+        assert(std::abs(rail::distance(test::velocity[13],{})-8.0f)<0.001f);
+    }
+    tick_at(impact_at+first_retry+5*interval);
+    assert(rail::run.passes==5);
     assert(check_noses(false)>0.1f);
-    tick_at(impact_at+1600);
+    tick_at(impact_at+closed);
     check_noses(true);
     test::noses_touch=true;
-    tick_at(impact_at+1616);
+    tick_at(impact_at+closed+16);
     assert(rail::run.contacts==0);
     tick_at(end_at);
     assert(test::railstatus=="\"miss\"");
+    no_kicks();
+    no_breakage();
+    assert(!test::door_queries);
     test::noses_touch=false;
+    cleaned();
+
+    // At 21 FPS each locomotive moves over three metres per frame. Advance
+    // the actual transforms from the commanded velocities during the free
+    // run and simulate both front colliders being stopped by the target.
+    rail::run={};
+    call_pair();
+    const auto frame_ms=[](unsigned frame_index) { return (1000ull*frame_index+10)/21; };
+    unsigned frame=1;
+    for (;frame_ms(frame)<impact_at-rail::free_ms;++frame) {
+        tick_at(frame_ms(frame));
+        assert(!rail::run.rolling && test::frozen[12] && test::frozen[13]);
+    }
+    tick_at(frame_ms(frame));
+    assert(rail::run.rolling && !rail::run.strike);
+    check_ram(0.067056f*static_cast<float>(impact_at-frame_ms(frame)));
+    assert(test::high_speed[12] && test::high_speed[13]);
+    for (++frame;frame_ms(frame-1)<impact_at;++frame) {
+        const float dt=0.001f*static_cast<float>(frame_ms(frame)-frame_ms(frame-1));
+        for (int i=0;i<2;++i) {
+            const int h=12+i;
+            const auto front=test::offset(h,{0,rail::run.nose[i],rail::run.vertical});
+            const auto panel=rail::along(rail::run.centre,rail::sign_for(i)*rail::run.panel[i]);
+            const float room=rail::distance(front,panel)-0.02f;
+            const auto v=test::velocity[h];
+            const float speed=rail::distance(v,{});
+            assert(room>0 && std::abs(speed-67.056f)<0.001f);
+            if (speed*dt>=room) test::train_touches|=1u<<i;
+            const float travel_time=std::min(dt,room/speed);
+            test::positions[h].x+=v.x*travel_time;
+            test::positions[h].y+=v.y*travel_time;
+        }
+        tick_at(frame_ms(frame));
+        for (const float peak:rail::run.peak) assert(std::abs(peak-67.056f)<0.001f);
+    }
+    const auto first_hit=frame_ms(frame-1);
+    assert(rail::run.strike==rail::run.started+first_hit && rail::run.contacts==3);
+    assert(test::railstatus=="\"strike\"");
+    check_ram(0.02f); // Do not reset measured nose hits to the 0.18 m fallback.
+    test::train_touches=0;
+    test::body_health=0.99f; // Weak damage despite both engine contacts.
+    unsigned retries=0;
+    ULONGLONG last_retry=0;
+    for (;frame_ms(frame)<first_hit+rail::squeeze_ms;++frame) {
+        const auto age=frame_ms(frame)-first_hit;
+        tick_at(frame_ms(frame));
+        if (age<closing) no_breakage();
+        if (rail::run.passes!=retries) {
+            assert(rail::run.passes==retries+1 && age<closing);
+            assert(age>=last_retry+(retries ? interval : first_retry));
+            assert(rail::run.last_pass==age);
+            last_retry=age;
+            if (++retries==1) {
+                check_ram(0.85f);
+                no_kicks();
+            } else {
+                check_alternate(retries);
+                check_kick(retries,retries-1);
+            }
+        }
+        if (age>=closed) check_noses(true);
+    }
+    assert(retries==5 && rail::run.retry && rail::run.kicks==4 && test::kick_events==4);
+    assert(test::door_queries==1 && test::windows==3 && test::broken_doors==3);
+    tick_at(frame_ms(frame));
+    assert(test::railstatus=="\"hit\"");
+    cleaned();
+
+    // Two earlier contacts must not trigger a kick if the brace has since
+    // drifted from the panel or turned sideways before repositioning.
+    rail::run={};
+    call_pair();
+    tick_at(impact_at);
+    test::train_touches=3;
+    tick_at(impact_at+16);
+    assert(rail::run.contacts==3);
+    test::train_touches=0;
+    tick_at(impact_at+first_retry);
+    check_ram(0.85f);
+    const auto second=impact_at+first_retry+interval;
+    tick_at(second-1);
+    test::positions[13]=rail::position(1,0.61f);
+    tick_at(second);
+    check_alternate(2);
+    assert(!(rail::run.braced&2u));
+    no_kicks();
+    tick_at(second+interval-1);
+    const auto aligned=test::offset(12,{0,rail::run.nose[0],rail::run.vertical});
+    test::heading[12]+=1.57079633f;
+    const auto wrong_direction=test::forward(12);
+    test::positions[12]={aligned.x-wrong_direction.x*rail::run.nose[0],
+                         aligned.y-wrong_direction.y*rail::run.nose[0],
+                         aligned.z-rail::run.vertical};
+    tick_at(second+interval);
+    check_alternate(3);
+    assert(!(rail::run.braced&1u));
+    no_kicks();
+    rail::tick(rail::run.beat+551);
+    assert(test::railstatus=="\"cancelled\"");
+    no_breakage();
+    no_kicks();
     cleaned();
 
     // A rotated, asymmetric body has an off-origin centre and exposes its
@@ -844,7 +1071,10 @@ int main() {
     test::train_touches=2;
     tick_at(impact_at+400);
     assert(rail::run.contacts==2 && rail::run.retry);
-    check_ram(0.05f);
+    check_ram(0.85f);
+    // Move the first nose 0.75 m under the commanded velocity to reach its panel.
+    test::positions[12].x+=0.75f*test::forward(12).x;
+    test::positions[12].y+=0.75f*test::forward(12).y;
     test::train_touches=1;
     tick_at(impact_at+420);
     assert(rail::run.contacts==3);
@@ -869,14 +1099,19 @@ int main() {
     tick_at(impact_at+16);
     assert(rail::run.contacts==3 && !rail::run.met);
     test::train_touches=0;
-    for (ULONGLONG dt=800;dt<1600;dt+=50) {
+    test::body_health=0.35f;
+    test::door_count=2;
+    test::missing_windows=1; // Left glass and right door are already gone.
+    test::missing_doors=2;
+    for (ULONGLONG dt=closing;dt<closed;dt+=50) {
         tick_at(impact_at+dt);
         check_noses(false);
     }
-    tick_at(impact_at+1600);
+    assert(test::door_queries==1 && test::windows==2 && test::broken_doors==1);
+    tick_at(impact_at+closed);
     check_noses(true);
     test::noses_touch=true;
-    tick_at(impact_at+1616);
+    tick_at(impact_at+closed+16);
     assert(rail::run.met && rail::run.minimum_gap<0.001f);
     test::noses_touch=false;
     tick_at(end_at-1);
@@ -893,10 +1128,13 @@ int main() {
     test::train_touches=3;
     tick_at(impact_at+16);
     test::train_touches=0;
-    tick_at(impact_at+1600);
+    test::door_count=1;
+    tick_at(impact_at+closed);
+    assert(rail::run.contacts==3 && test::door_queries==1);
+    no_breakage();
     check_noses(true);
     rail::on_request("","\"off\"",nullptr);
-    tick_at(impact_at+1616);
+    tick_at(impact_at+closed+16);
     assert(test::railstatus=="\"cancelled\"");
     cleaned();
     rail::run={};
@@ -926,7 +1164,7 @@ int main() {
     test::noses_touch=false;
     rail::shutdown();
     cleaned();
-    std::puts("Train staging, 150 mph alignment, centre clamp, native contact, retry, cancellation and cleanup passed");
+    std::puts("Train staging, 21 FPS approach, 150 mph alignment, retries, kicks, parts, centre clamp and cleanup passed");
     check_group();
     check_ped_impact();
 }
