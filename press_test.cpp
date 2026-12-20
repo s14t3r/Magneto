@@ -64,8 +64,110 @@ Vector3 offset(uint64_t handle,Vector3 local) {
 }
 void init(uint64_t native) { id = native; count = 0; }
 void push(uint64_t arg) { assert(count < 16); args[count++] = arg; }
+
+// A separate aiming scene keeps the short-range and rail probes unchanged.
+// The car and plane model keys deliberately share the same low 32 bits.
+namespace sky {
+constexpr uint64_t plane_model=0xFEDC123489ABCDEFULL, car_model=0xABCD123489ABCDEFULL;
+constexpr uint64_t jet_model=0x719E595BD68E4625ULL;
+struct Target {
+    Entity handle{};
+    Vector3 position{};
+    uint64_t model=plane_model;
+    bool vehicle=true, attached=false, mission=false, visible=true, airborne=true;
+    float height=0;
+};
+struct Ray {
+    bool hit=false;
+    Entity entity{};
+    unsigned state=2; // Synchronous probe completed.
+    Vector3 from{}, to{};
+};
+struct Scene {
+    bool active=false;
+    Vector3 eye{8,-5,3}, rotation{0.30f,0,0.45f};
+    Entity own{};
+    Target targets[8]{};
+    int size=0, scans=0, probes=0, classes=0;
+    Ray rays[3]{};
+    Vector3 point(float range,float lateral=0) const {
+        const float sx=std::sin(rotation.z), cy=std::cos(rotation.z);
+        const float horizontal=range*std::cos(rotation.x);
+        return {eye.x-sx*horizontal+cy*lateral,eye.y+cy*horizontal+sx*lateral,
+                eye.z+range*std::sin(rotation.x)};
+    }
+    Target& add(Entity handle,float range,float lateral=0) {
+        assert(size<8);
+        auto& t=targets[size++];
+        t.handle=handle;
+        t.position=point(range,lateral);
+        return t;
+    }
+} scene;
+
+int all(int kind,Entity* out,int cap) {
+    assert(scene.active && kind==VH_WORLD_VEHICLES && out && cap>=scene.size);
+    ++scene.scans;
+    for (int i=0;i<scene.size;++i) out[i]=scene.targets[i].handle;
+    return scene.size;
+}
+
+bool native() {
+    switch (id) {
+    case 0xF467A691A6ACDFDFull: std::memcpy(result,&scene.eye,sizeof(Vector3)); return true;
+    case 0xA7D6A859FDAD2D4Aull: std::memcpy(result,&scene.rotation,sizeof(Vector3)); return true;
+    case 0x5CE1AA79C886F927ull: {
+        assert(scene.probes<3 && count==8 && args[5]==1 && !args[6]);
+        auto& ray=scene.rays[scene.probes++];
+        std::memcpy(&ray.from,args,sizeof(Vector3));
+        std::memcpy(&ray.to,args+2,sizeof(Vector3));
+        result[0]=static_cast<uint64_t>(scene.probes);
+        return true;
+    }
+    case 0xAEF704E212175383ull: {
+        assert(scene.probes>0 && args[0]==static_cast<uint64_t>(scene.probes));
+        const auto& ray=scene.rays[scene.probes-1];
+        *reinterpret_cast<uint64_t*>(args[1])=ray.hit ? 1u : 0u;
+        std::memcpy(reinterpret_cast<void*>(args[4]),&ray.entity,sizeof(Entity));
+        result[0]=ray.state;
+        return true;
+    }
+    case 0xE5D157829F6B52FEull:
+        assert(args[0]==1);
+        std::memcpy(result,&scene.own,sizeof(Entity));
+        return true;
+    case 0x535078529427C5E3ull: // IS_THIS_MODEL_A_PLANE
+        assert(count==1 && (args[0]==plane_model || args[0]==car_model || args[0]==jet_model));
+        ++scene.classes;
+        result[0]=args[0]==plane_model; // Jet requires the explicit model list.
+        return true;
+    }
+    if (count<2) return false;
+    for (int i=0;i<scene.size;++i) {
+        const auto& t=scene.targets[i];
+        if (t.handle!=Entity{args[0],args[1]}) continue;
+        switch (id) {
+        case 0xD1F0E9882BD42914ull: result[0]=1; break;
+        case 0xA03313B33C26950Bull: result[0]=t.vehicle; break;
+        case 0xD225B15A307E896Eull: result[0]=!t.vehicle; break;
+        case 0x40A63F48119529C5ull: result[0]=t.attached; break;
+        case 0xB24B442EEC7E6F09ull: result[0]=t.mission; break;
+        case 0x805BFB3500369134ull: result[0]=t.visible; break;
+        case 0xB68DFF497791C813ull: result[0]=t.airborne; break;
+        case 0x5F709C16F2C4A451ull: std::memcpy(result,&t.height,sizeof(float)); break;
+        case 0x6DEF2C9A2589560Cull: result[0]=t.model; break;
+        case 0x6C660BB25792A0F9ull: std::memcpy(result,&t.position,sizeof(Vector3)); break;
+        default: return false;
+        }
+        return true;
+    }
+    return false;
+}
+} // namespace sky
+
 uint64_t* call() {
     std::memset(result, 0, sizeof(result));
+    if (sky::scene.active && sky::native()) return result;
     switch (id) {
     case 0xD225B15A307E896Eull: result[0]=args[0]==1 || (args[0]==3 && rejected!=PedGuard::not_ped); break;
     case 0x566D8862467FF9E2ull: result[0]=args[0]==1 || (args[0]==3 && rejected!=PedGuard::animal); break;
@@ -333,9 +435,149 @@ int64_t finish(Entity ped,Entity player,Vector3 at) {
 #define spawnObject test::spawn
 #define spawnVehicle test::spawn_loco
 #define eventEmit test::emit
+#define worldGetAll test::sky::all
 #define GetTickCount64 test::ticks
 #include "press.cpp"
 #undef GetTickCount64
+#undef worldGetAll
+
+void check_plane_aim() {
+    using test::sky::scene;
+    constexpr Entity plane{0x8000000000000009ull,0xfedcba9876543210ull};
+    constexpr Entity nearer{7,0x1122334455667788ull};
+    constexpr auto hit="\"7389,8000000000000009,fedcba9876543210,plane\"";
+    const auto reset=[] {
+        scene={};
+        scene.active=true;
+        test::aimhit.clear();
+        test::simulated_ms+=1000;
+    };
+    const auto aim=[](int probes,int scans,bool ped=false) {
+        on_aim(aim_channel,ped ? "\"7389,ped\"" : "\"7389\"",nullptr);
+        assert(aim_request.pending);
+        process_aim(test::simulated_ms);
+        assert(!aim_request.pending && scene.probes==probes && scene.scans==scans);
+        for (int i=0;i<probes;++i)
+            assert(rail::distance(scene.rays[i].from,scene.eye)<0.01f);
+        assert(rail::distance(scene.rays[0].to,scene.point(65))<0.01f);
+        if (probes>1) assert(rail::distance(scene.rays[1].to,scene.point(2500))<0.01f);
+    };
+    const auto direct=[&](float range=900.0f) -> test::sky::Target& {
+        reset();
+        scene.rays[1]={true,plane};
+        return scene.add(plane,range);
+    };
+    aim_request={};
+    test::simulated_ms=40000;
+    for (auto invalid : {"\"7389,other\"","\"7389,ped,plane\"","\"-7389,ped\"","\"7389,ped\"!"}) {
+        on_aim(aim_channel,invalid,nullptr);
+        assert(!aim_request.pending);
+    }
+    direct();
+    aim(2,0);
+    assert(test::aimhit==hit && scene.classes==1);
+    direct().model=test::sky::jet_model;
+    aim(2,0);
+    assert(test::aimhit==hit); // Native returns false for this known jet.
+    direct().model=test::sky::car_model;
+    aim(2,0);
+    assert(test::aimhit.empty()); // Low 32 bits match the valid plane model.
+    direct().vehicle=false;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    direct();
+    scene.own=plane;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    direct().mission=true;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    direct().attached=true;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    direct(2505.0f);
+    aim(2,0);
+    assert(test::aimhit.empty());
+
+    // Below the altitude threshold, require either air state or ground clearance.
+    for (int source=0;source<4;++source) {
+        auto& t=direct(650);
+        scene.rotation.x=source==3 ? 0.12f : 0.04f;
+        t.position=scene.point(650);
+        t.airborne=source==1;
+        t.height=source==2 ? 12.0f : 0.0f;
+        aim(2,0);
+        assert(test::aimhit==(source ? hit : ""));
+    }
+    // A valid near target keeps the original reply shape. An obstructed
+    // or incomplete near trace must never fall through to sky targeting.
+    direct();
+    scene.add(nearer,30).model=test::sky::car_model;
+    scene.rays[0]={true,nearer};
+    aim(1,0);
+    assert(test::aimhit=="\"7389,0000000000000007,1122334455667788\"");
+    direct();
+    scene.rays[0].hit=true; // Wall with no entity handle.
+    aim(1,0);
+    assert(test::aimhit.empty());
+    direct();
+    scene.rays[0].state=1;
+    aim(1,0);
+    assert(test::aimhit.empty());
+    direct();
+    aim(1,0,true);
+    assert(test::aimhit.empty());
+    direct();
+    scene.add(nearer,19).vehicle=false;
+    scene.rays[0]={true,nearer};
+    aim(1,0,true);
+    assert(test::aimhit=="\"7389,0000000000000007,1122334455667788\"");
+    direct();
+    scene.rotation.x=0.03f;
+    aim(1,0);
+    assert(test::aimhit.empty());
+    direct();
+    scene.rays[1].entity={}; // Distant obstruction prevents cone fallback.
+    aim(2,0);
+    assert(test::aimhit.empty());
+    reset();
+    scene.rays[1].state=1;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    reset();
+    aim(2,1);
+    assert(test::aimhit.empty());
+
+    // Rank by angle, not absolute offset or range. The closer aircraft is
+    // 9 m off axis at 300 m (1.72 degrees), the other 12 m at 1200 m (0.57).
+    for (int los=0;los<5;++los) {
+        reset();
+        scene.add(nearer,300,9);
+        const auto expected=scene.add(plane,1200,-12).position;
+        scene.add({8,1},800).visible=false;
+        scene.add({9,2},850).mission=true;
+        scene.add({10,3},900).attached=true;
+        scene.add({11,4},950).model=test::sky::car_model;
+        scene.add({12,5},2600);
+        scene.own=scene.add({13,6},1000).handle;
+        if (los==1) scene.rays[2]={true,plane};
+        if (los==2) scene.rays[2].hit=true; // Scenery on the line to the selected plane.
+        if (los==3) scene.rays[2]={true,{plane.a,plane.b+1}};
+        if (los==4) scene.rays[2].state=1;
+        aim(3,1);
+        assert(rail::distance(scene.rays[2].to,expected)<0.01f);
+        assert(test::aimhit==(los<2 ? hit : ""));
+    }
+    reset();
+    scene.add(plane,800,65); // 4.65 degrees off axis.
+    scene.add(nearer,-800);  // Behind the camera.
+    aim(2,1);
+    assert(test::aimhit.empty());
+    scene={};
+    aim_request={};
+    test::simulated_ms=0;
+    std::puts("Long-range aircraft classification, angular selection, visibility and aim mode checks passed");
+}
 
 void check_ped_impact() {
     using test::PedGuard;
@@ -611,6 +853,7 @@ int main() {
     assert(test::aimhit == "\"984129,0000000000000002,0000000000000000\"");
     on_aim(aim_channel, "\"bad\"", nullptr);
     assert(!aim_request.pending);
+    check_plane_aim();
     assert(std::abs(panel_shift({0,0,0},{0,1.3f,0},{0,0.7f,0},0.3f)-0.235f)<0.001f);
     assert(panel_shift({0,0,0},{0,1.3f,0},{0,1.04f,0},0.3f)<0);
     assert(panel_shift({0,0,0},{0,1.3f,0},{0,-2,0},0.3f)==0);

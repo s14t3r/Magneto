@@ -22,8 +22,9 @@ end
 vh = {
   mod={name="Magneto"},
   ticks=function() return now end,
-  store={get=function(k,d) return store[k] or d end,
+  store={get=function(k,d) if store[k]~=nil then return store[k] end return d end,
          set=function(k,v) store[k]=v end},
+  model_key=function(e) return e.plane and 0xc900111122223333 or 123 end,
   pad=function() return pad_state end,
   mouse=function() return mouse_state end,
   joaat=function(name) return name end,
@@ -110,6 +111,9 @@ vh.native=function(name,...)
   end
   if name=="ENTITY::DOES_ENTITY_EXIST" then return args[1]~=nil end
   if name=="ENTITY::IS_ENTITY_A_VEHICLE" then return args[1].kind=="vehicle" end
+  if name=="ENTITY::IS_ENTITY_IN_AIR" then return args[1].airborne or false end
+  if name=="ENTITY::IS_ENTITY_ATTACHED" then return args[1].attached or false end
+  if name=="VEHICLE::_0x535078529427C5E3" then return args[1]==0xc900111122223333 end
   if name=="ENTITY::IS_ENTITY_A_PED" then return args[1].kind=="ped" end
   if name=="PED::IS_PED_A_PLAYER" then return args[1]==player or args[1].human_player or false end
   if name=="PED::IS_PED_ON_FOOT" then return not args[1].seated end
@@ -147,9 +151,10 @@ function count_calls(name)
 end
 '''
 
-def load_mod(saved_max=None):
+def load_mod(saved_max=None, *, tracking=True):
     runtime = LuaRuntime(unpack_returned_tuples=True)
     runtime.execute(HOST)
+    runtime.globals().store.track_aim = tracking
     if saved_max is not None:
         runtime.globals().store.deform_max = saved_max
     runtime.execute(Path(__file__).with_name("main.lua").read_text(encoding="utf-8"))
@@ -759,6 +764,123 @@ assert(last_call("ENTITY::SET_ENTITY_VELOCITY").args[2].x==0)
 ''')
 print("Magneto hold, pressure, 300 mph throw, train controls, one-frame kicks, heartbeat, cooldown and cleanup checks passed")
 
+# Bridge-marked aircraft can be acquired beyond the normal 65 m ray. Move
+# the simulated airframe each frame, with gravity and varying frame lengths.
+for tracking in (True, False):
+    lua = load_mod(tracking=tracking)
+    lua.globals().tracking = tracking
+    lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=2}
+camera_rot.x=math.pi/6
+car.x,car.y,car.z=0,1700,984
+ray_entity=car -- the native's model list may succeed when the Lua predicate does not
+pad_state={lt=1}
+frame(100)
+local nonce=last_call("jamie.magneto.aim").args[1]
+assert(nonce=="100")
+local key="c900111122223333,0000444455556666"
+hooks["jamie.magneto.aimhit"](nil,nonce..","..key..",plane")
+local vname="ENTITY::SET_ENTITY_VELOCITY"
+local elapsed=100
+local arrived=false
+for step=1,265 do
+  local ms=({35,50,45,40,50})[(step-1)%5+1]
+  elapsed=elapsed+ms
+  if step==3 then car.mission=true end -- recently pinned by this script
+  if step==5 then
+    camera_rot.z=-math.pi/2
+    pad_state.rt,pad_state.rb,pad_state.down=1,true,true
+    hooks["jamie.magneto.railstatus"](nil,"ready")
+    hooks["jamie.magneto.status"](nil,"ready")
+  elseif step==10 then pad_state.rt,pad_state.rb,pad_state.down=0,false,false end
+  frame(elapsed)
+  local v=last_call(vname).args[2]
+  assert(last_call(vname).args[1]==car and math.sqrt(v.x^2+v.y^2+v.z^2)<=260.001)
+  if step==1 then
+    assert(car.kept and v.z<0 and v.y<0 and last_call("jamie.magneto.held").args[1]==key)
+    assert(last_call("text").args[1]:find("Pulling plane") and last_call("text").args[1]:find(" m"))
+  end
+  assert(not last_call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET"))
+  assert(not last_call("ENTITY::SET_ENTITY_MAX_SPEED"))
+  assert(not last_call("jamie.magneto.press") and not last_call("jamie.magneto.train"))
+  for _,call in ipairs(calls) do
+    if call.name=="MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD" then assert(call.args[1].z<30) end
+  end
+  local dt=ms/1000
+  car.x,car.y,car.z=car.x+dt*v.x,car.y+dt*v.y,car.z+dt*v.z-4.905*dt*dt
+  if last_call("text").args[1]:find("R1 crush") then arrived=true break end
+end
+assert(arrived and count_calls("jamie.magneto.held")>40)
+local horizon=math.cos(math.pi/6)*50
+assert(math.abs(car.x-(tracking and horizon or 0))<0.5)
+assert(math.abs(car.y-(tracking and 0 or horizon))<0.5 and math.abs(car.z-26.95)<0.5)
+hooks["jamie.magneto.status"](nil,"ready")
+pad_state.rb=true
+frame(elapsed+45)
+assert(last_call("jamie.magneto.press").args[1]:sub(1,33)==key)
+pad_state.rb,pad_state.rt=false,1
+frame(elapsed+90)
+assert(last_call("jamie.magneto.press").args[1]=="off")
+assert(last_call("ENTITY::SET_ENTITY_MAX_SPEED").args[2]==134.112)
+local v=last_call(vname).args[2]
+assert(math.abs(math.sqrt(v.x^2+v.y^2+v.z^2)-134.112)<0.01)
+''')
+
+for case in ("ordinary", "direct_far", "old_nonce", "old_reply", "delayed_frame", "own", "mission",
+             "attached", "ped", "too_far", "release", "menu", "settings", "switch", "missing_camera"):
+    lua = load_mod()
+    lua.globals().case = case
+    lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=2}
+car.x,car.y,car.z=0,1500,400
+ray_entity=car
+pad_state={lt=1}
+if case=="own" then own_car=car
+elseif case=="mission" then car.mission=true
+elseif case=="attached" then car.attached=true
+elseif case=="ped" then ray_entity=other
+elseif case=="too_far" then car.y=2501
+elseif case=="missing_camera" then camera_pos=nil
+elseif case=="direct_far" then aim_entity=car; car.plane,car.airborne=true,true end
+frame(100)
+local nonce=last_call("jamie.magneto.aim").args[1]
+local key="c900111122223333,0000444455556666"
+if case=="old_nonce" then nonce="99"
+elseif case=="old_reply" then now=500
+elseif case=="menu" then hooks.menu_opened(); hooks.menu_closed()
+elseif case=="switch" then pages[1].items["Ped mode"].fn(true)
+elseif case=="settings" then pad_state={lb=true,up=true}
+elseif case=="release" then pad_state.lt=0 end
+local suffix=(case=="ordinary" or case=="direct_far") and "" or ",plane"
+hooks["jamie.magneto.aimhit"](nil,nonce..","..key..suffix)
+frame((case=="old_reply" or case=="delayed_frame") and 520 or 145)
+assert(not last_call("jamie.magneto.held") and not last_call("ENTITY::SET_ENTITY_VELOCITY"))
+assert(not last_call("ENTITY::SET_ENTITY_AS_MISSION_ENTITY"))
+''')
+
+lua = load_mod()
+lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=2}
+car.x,car.y,car.z,car.plane,car.airborne=0,25,20,true,true
+aim_entity=car
+pad_state={lt=1}
+frame(100)
+assert(last_call("text").args[1]:find("Pulling plane"))
+assert(last_call("ENTITY::SET_ENTITY_VELOCITY").args[2].z<0)
+pad_state.lt=0
+frame(150)
+local v=last_call("ENTITY::SET_ENTITY_VELOCITY").args[2]
+assert(v.x==0 and v.y==0 and v.z==0)
+assert(count_calls("ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED")==1)
+local writes=count_calls("ENTITY::SET_ENTITY_VELOCITY")
+frame(200)
+assert(count_calls("ENTITY::SET_ENTITY_VELOCITY")==writes)
+''')
+print("Airborne plane range, tracking, fixed aim, velocity pull, handoff, drop and stale hit checks passed")
+
 lua = load_mod()
 lua.execute(r'''
 hotkeys.F18()
@@ -805,7 +927,8 @@ aim_entity=nil
 ray_entity=other
 pad_state.lt=1
 frame(5850)
-local nonce=last_call("jamie.magneto.aim").args[1]
+local nonce=last_call("jamie.magneto.aim").args[1]:match("^(%d+),ped$")
+assert(nonce)
 hooks["jamie.magneto.aimhit"](nil,nonce..",0000000000000003,0000000000000000")
 frame(5870)
 assert(last_call("jamie.magneto.held").args[1]=="0000000000000003,0000000000000000")

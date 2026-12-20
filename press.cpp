@@ -31,6 +31,7 @@ struct AimRequest {
     unsigned long long nonce = 0;
     bool pending = false;
     ULONGLONG next_probe = 0;
+    bool ped = false;
 } aim_request;
 
 struct Request {
@@ -94,10 +95,13 @@ void on_press(const char*, const char* json, void*) {
 }
 
 void on_aim(const char*, const char* json, void*) {
-    if (!json || *json != '"') return;
+    if (!json || *json != '"' || json[1]<'0' || json[1]>'9') return;
     char* end = nullptr;
     const auto nonce = std::strtoull(json + 1, &end, 10);
-    if (!end || end == json + 1 || *end != '"' || end[1] != '\0') return;
+    if (!end || end==json+1 || end-json>21) return;
+    const bool ped = std::strcmp(end,",ped\"")==0;
+    if (!ped && std::strcmp(end,"\"")!=0) return;
+    aim_request.ped = ped;
     aim_request.nonce = nonce;
     aim_request.pending = true;
 }
@@ -118,40 +122,134 @@ bool squeezing(Entity car, ULONGLONG now) {
     return d2 > 3.0f * 3.0f && d2 < 80.0f * 80.0f;
 }
 
-void process_aim(ULONGLONG now) {
-    if (!aim_request.pending || now < aim_request.next_probe) return;
-    const auto nonce = aim_request.nonce;
-    aim_request.pending = false;
-    aim_request.next_probe = now + 200;
-    const auto player = PLAYER::PLAYER_PED_ID();
-    if (!exists(player)) return;
-    const auto from = CAM::GET_GAMEPLAY_CAM_COORD();
-    const auto rot = CAM::GET_GAMEPLAY_CAM_ROT(2); // 1.0.2.1 radians.
-    const float cp = std::cos(rot.x);
-    const Vector3 to{from.x - std::sin(rot.z) * cp * 65.0f,
-                     from.y + std::cos(rot.z) * cp * 65.0f,
-                     from.z + std::sin(rot.x) * 65.0f};
+namespace sky {
+constexpr float reach=2500.0f;
+constexpr float near_reach=65.0f;
+constexpr float cone_slope=0.06116f; // tan(3.5 degrees)
+struct Ray { bool complete=false, blocked=false; Entity entity{}; };
+Ray trace(Vector3 from,Vector3 to,Entity player) {
     const int probe = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(
-        from, to, -1, player, 7); // -1 includes walls; never target through one.
-    if (probe <= 0) return;
+        from,to,-1,player,7);
+    if (probe<=0) return {};
     alignas(16) uint64_t hit[2]{}, end[2]{}, normal[2]{}, entity[2]{};
     const auto result = vh::invoke<uint32_t>(0xAEF704E212175383ull, probe,
         hit, end, normal, entity, FALSE);
-    if (result != 2 || !(hit[0] & 0xFF)) return;
-    // Lua validates the selected mode again on receipt. Never ray through
-    // a ped or vehicle in the way to grab something behind it.
-    const Entity candidate{entity[0],entity[1]};
-    if (!exists(candidate) || candidate==player ||
-        (!ENTITY::IS_ENTITY_A_VEHICLE(candidate) && !ENTITY::IS_ENTITY_A_PED(candidate)) ||
-        candidate == PED::GET_VEHICLE_PED_IS_USING(player, FALSE)) return;
-    const auto p = ENTITY::GET_ENTITY_COORDS(candidate, TRUE);
-    const float d2 = (p.x-from.x)*(p.x-from.x) + (p.y-from.y)*(p.y-from.y) +
-        (p.z-from.z)*(p.z-from.z);
-    if (d2 > 65.0f * 65.0f) return;
+    return {result==2,(hit[0]&0xff)!=0,{entity[0],entity[1]}};
+}
+float length2(Vector3 d) { return d.x*d.x+d.y*d.y+d.z*d.z; }
+Vector3 difference(Vector3 p,Vector3 origin) {
+    return {p.x-origin.x,p.y-origin.y,p.z-origin.z};
+}
+bool plane_model(Entity vehicle) {
+    // ViceHook's generated GET_ENTITY_MODEL truncates the 64-bit key.
+    const uint64_t key=vh::invoke<uint64_t>(model_native,vehicle);
+    if (!key) return false;
+    if (vh::invoke<BOOL>(0x535078529427C5E3ull,key)) return true; // IS_THIS_MODEL_A_PLANE
+    // Stock fixed-wing keys, including distant jet variants. A car in
+    // mid-jump, a helicopter and scenery with no handle are ineligible.
+    switch (key) {
+    case 0xA10BB1F7EDA7D841ull: case 0xAFBE251620DAF34Dull: // 216cstreamer, dodo
+    case 0xA44599A225B944EEull: case 0x01707A893E970344ull: // duster, duster2
+    case 0xA63BAA8E11CBBCFFull: case 0x82626DC593D0A997ull: // dzy200, dzy80
+    case 0x719E595BD68E4625ull: case 0xC4B9356855245200ull: // jet, jet2
+    case 0xF9C61F0E90752BEDull: case 0x67A1CBFE0ADDFD54ull: // mallard, mammatus
+    case 0xE083106878133705ull: case 0xA12D0ADFB58E0BC1ull: // nimbus, shamal
+        return true;
+    default: return false;
+    }
+}
+bool eligible(Entity car,Vector3 delta) {
+    return ENTITY::IS_ENTITY_A_VEHICLE(car) && plane_model(car) &&
+        !ENTITY::IS_ENTITY_A_MISSION_ENTITY(car) && !ENTITY::IS_ENTITY_ATTACHED(car) &&
+        (ENTITY::IS_ENTITY_IN_AIR(car) || ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND(car,TRUE)>5.0f ||
+         delta.z>35.0f);
+}
+void reply(Entity candidate,bool plane,float d2) {
     char message[96];
-    std::snprintf(message, sizeof(message), "\"%llu,%016llx,%016llx\"",
-        nonce, candidate.a, candidate.b);
+    std::snprintf(message,sizeof(message),"\"%llu,%016llx,%016llx%s\"",
+        aim_request.nonce,candidate.a,candidate.b,plane ? ",plane" : "");
     eventEmit(aim_hit_channel, message);
+    if (plane) {
+        char line[96];
+        std::snprintf(line,sizeof(line),"MagnetoPress: plane acquired at %.0f m",std::sqrt(d2));
+        logLine(line);
+    }
+}
+void assist(ULONGLONG now,Vector3 from,Vector3 dir,Entity player,Entity own) {
+    // Only reached on a clear sky miss in single-vehicle mode, at most 5 Hz.
+    // Use a capped, reusable buffer and filter by angle before model calls.
+    static std::array<Entity,1024> pool{};
+    const auto count=worldGetAll(VH_WORLD_VEHICLES,pool.data(),static_cast<int>(pool.size()));
+    if (count<=0) return;
+    Entity best{};
+    Vector3 point{};
+    float slope2=cone_slope*cone_slope, best_dist2=reach*reach;
+    for (int i=0;i<std::min(count,static_cast<int>(pool.size()));++i) {
+        const auto car=pool[i];
+        if (car==own || car==player || !exists(car)) continue;
+        const auto p=ENTITY::GET_ENTITY_COORDS(car,TRUE);
+        const auto d=difference(p,from);
+        const float depth=d.x*dir.x+d.y*dir.y+d.z*dir.z;
+        const float d2=length2(d);
+        if (!(depth>6.0f && d2<=reach*reach)) continue;
+        const float score=std::max(0.0f,d2-depth*depth)/(depth*depth);
+        if (score>slope2 || (score==slope2 && d2>=best_dist2)) continue;
+        if (!eligible(car,d) || !ENTITY::IS_ENTITY_VISIBLE(car)) continue;
+        slope2=score;
+        best_dist2=d2;
+        best=car;
+        point=p;
+    }
+    if (best.valid()) {
+        const auto path=trace(from,point,player);
+        if (path.complete && (!path.blocked || path.entity==best)) reply(best,true,best_dist2);
+        return;
+    }
+    static ULONGLONG next_log=0;
+    if (now>=next_log) {
+        next_log=now+6000;
+        logLine("MagnetoPress: no loaded plane in the aim cone");
+    }
+}
+} // namespace sky
+
+void process_aim(ULONGLONG now) {
+    if (!aim_request.pending || now<aim_request.next_probe) return;
+    aim_request.pending=false;
+    aim_request.next_probe=now+200;
+    const auto player=PLAYER::PLAYER_PED_ID();
+    if (!exists(player)) return;
+    const auto from=CAM::GET_GAMEPLAY_CAM_COORD();
+    const auto rot=CAM::GET_GAMEPLAY_CAM_ROT(2); // 1.0.2.1 radians.
+    const float cp=std::cos(rot.x);
+    const Vector3 dir{-std::sin(rot.z)*cp,std::cos(rot.z)*cp,std::sin(rot.x)};
+    if (!std::isfinite(sky::length2(dir)) || !std::isfinite(sky::length2(from))) return;
+    const auto endpoint=[&](float range) {
+        return Vector3{from.x+dir.x*range,from.y+dir.y*range,from.z+dir.z*range};
+    };
+    const auto own=PED::GET_VEHICLE_PED_IS_USING(player,FALSE);
+    const bool looking_up=!aim_request.ped && dir.z>=0.035f;
+    auto ray=sky::trace(from,endpoint(sky::near_reach),player);
+    if (!ray.complete) return;
+    if (!ray.blocked) {
+        if (!looking_up) return;
+        ray=sky::trace(from,endpoint(sky::reach),player);
+        if (!ray.complete) return;
+        if (!ray.blocked) {
+            sky::assist(now,from,dir,player,own);
+            return;
+        }
+    }
+    // A wall or a nearer entity ends the search, even for an airborne target.
+    const auto candidate=ray.entity;
+    if (candidate==player || candidate==own || !exists(candidate)) return;
+    const auto delta=sky::difference(ENTITY::GET_ENTITY_COORDS(candidate,TRUE),from);
+    const auto d2=sky::length2(delta);
+    if (!(d2<=sky::reach*sky::reach)) return;
+    if (looking_up && sky::eligible(candidate,delta)) sky::reply(candidate,true,d2);
+    else if (d2<=sky::near_reach*sky::near_reach &&
+             (ENTITY::IS_ENTITY_A_VEHICLE(candidate) || ENTITY::IS_ENTITY_A_PED(candidate)))
+        sky::reply(candidate,false,d2);
 }
 
 Bounds dimensions(Entity car, bool block = false) {
@@ -485,7 +583,7 @@ void script_main() {
     const bool peds=trains && eventSubscribe(module,"jamie.magneto.pedfx",ped_impact::on_request,nullptr);
     unloadHandlerRegister(module, [] { ped_damage::shutdown(); group::shutdown(); rail::shutdown(); cleanup(); });
     if (!peds || !ped_damage::start(module)) logLine("MagnetoPress: ped finish unavailable on this build");
-    logLine("MagnetoPress 0.2.9 started");
+    logLine("MagnetoPress 0.2.10 started");
     ULONGLONG last_status = 0;
     for (;;) {
         const auto now = GetTickCount64();

@@ -67,6 +67,8 @@ endif()
 install(TARGETS MagnetoPress RUNTIME DESTINATION mods)
 install(FILES main.lua manifest.ini ped_effects.ini DESTINATION mods/scripts/magneto)
 install(FILES
+  VICEHOOK-MIT.txt
+  VICEHOOK-NOTICE.md
   vendor/OverkillVI/LICENSE
   vendor/OverkillVI/CREDITS.md
   vendor/OverkillVI/LICENSES/VISE-MIT.txt

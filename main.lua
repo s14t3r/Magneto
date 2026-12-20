@@ -1,4 +1,4 @@
--- Magneto: aim a pistol with L2 to lift a car. R1 squeezes it, D-pad Down
+-- Magneto: aim a pistol with L2 to lift a car or pull in a plane. R1 squeezes it, D-pad Down
 -- sends two trains and R2 throws the held car in the camera direction.
 -- MagnetoPress supplies the physical impacts. Ammo stays in the inventory.
 
@@ -28,8 +28,13 @@ local failed = {}
 local aim_result = vh.buffer(16) -- GTA VI Entity handles are 16 bytes.
 local ray_result = vh.buffer(16)
 local car_key, impulse, start_z
-local pending_nonce, pending_ray = nil, nil
+local pending_nonce, pending_ray, pending_plane
 local last_aim_request, last_held = -10000, -10000
+local RAY_MAX_AGE = 350
+local PLANE_REACH, PLANE_HOLD = 2500, 50
+local function clear_ray()
+  pending_nonce, pending_ray, pending_plane = nil, nil, nil
+end
 local lift_locked = false
 local sending, warned_bridge, warned_failure = false, false, false
 local last_ready = -10000
@@ -227,6 +232,20 @@ local function ground_at(x, y, z)
   end
 end
 
+-- A plane can start kilometres above us. Sample the ground near the hold
+-- point, never the plane's initial altitude. Keep this point for fixed aim.
+local function plane_anchor(origin)
+  local cam = native("CAM::GET_GAMEPLAY_CAM_COORD")
+  local dir = aim_direction()
+  if not cam or not dir then return end
+  local x,y,z = cam.x+dir.x*PLANE_HOLD, cam.y+dir.y*PLANE_HOLD, cam.z+dir.z*PLANE_HOLD
+  if not (math.abs(x)<1e6 and math.abs(y)<1e6 and math.abs(z)<1e6) then return end
+  local floor = ground_at(x,y,cam.z+15) or (origin.z-1)
+  local now = vh.ticks()
+  return {x=x,y=y,z=math.max(z-0.05,floor+4.52), range=PLANE_HOLD,
+          plane=true,pulling=now,clearance=4.0,floor=floor,gx=x,gy=y,sample_after=now+150}
+end
+
 local function follow_aim(a, pos, now, is_ped)
   if not track_aim then return end
   local cam = native("CAM::GET_GAMEPLAY_CAM_COORD")
@@ -248,14 +267,14 @@ local function follow_aim(a, pos, now, is_ped)
   local x,y = cam.x+dir.x*d, cam.y+dir.y*d
   local bias = is_ped and 0.16 or 0.05
   if now >= a.sample_after and ((x-a.gx)^2+(y-a.gy)^2 > 1 or now>=a.sample_after+500) then
-    local floor = ground_at(x,y,math.max(cam.z,pos.z)+2.0)
+    local floor = ground_at(x,y,a.plane and cam.z+15 or math.max(cam.z,pos.z)+2.0)
     if floor then a.floor = floor end
     a.sample_after, a.gx, a.gy = now+150, x, y
   end
   -- Bring a low target closer along the ray when possible, then stop at
   -- street level. Looking up raises it freely without driving the camera.
   local bottom = a.floor + a.clearance + (is_ped and 0.32 or 0.52)
-  if dir.z < -0.01 and cam.z+dir.z*d-bias < bottom then
+  if not a.plane and dir.z < -0.01 and cam.z+dir.z*d-bias < bottom then
     d = clamp((cam.z-bottom-bias)/(-dir.z), math.max(9, a.range*0.72), a.range)
   end
   local nx,ny,nz = cam.x+dir.x*d, cam.y+dir.y*d, math.max(bottom,cam.z+dir.z*d-bias)
@@ -411,22 +430,27 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
   return true
 end
 
-local function release_car()
+local function release_car(skip_brake)
   release_ped()
   stop_group()
   stop_press()
   stop_train(true)
-  if target and valid_car(target) then
+  if not skip_brake and target and valid_car(target) then
     native("ENTITY::SET_ENTITY_VELOCITY", target, {x=0,y=0,z=0})
     native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
   end
-  if kept then
+  if kept and anchor and anchor.pulling then
+    -- A cancelled pull must be targetable again. The aircraft scan skips
+    -- mission entities, including those pinned by our own hold.
+    unpin(kept)
+    kept = nil
+  elseif kept then
     unpin(dropped)
     dropped, kept = kept, nil
     dropped.expires = vh.ticks() + 8000
   end
   target, anchor, car_key, start_z = nil, nil, nil, nil
-  pending_nonce, pending_ray = nil, nil
+  clear_ray()
   last_held, lift_locked = -10000, false
   last_impulse = -10000
 end
@@ -528,65 +552,97 @@ local function holding_pistol(ped)
   return weapon and weapon ~= 0 and native("WEAPON::IS_WEAPON_PISTOL", weapon)
 end
 
+local function eligible_plane(car)
+  if native("ENTITY::IS_ENTITY_ATTACHED", car) ~= false then return false end
+  if native("ENTITY::IS_ENTITY_A_MISSION_ENTITY", car) == false then return true end
+  -- Ambient vehicles pinned by this script become mission entities.
+  return ((kept and kept.car == car) or (dropped and dropped.car == car)) and
+    native("ENTITY::DOES_ENTITY_BELONG_TO_THIS_SCRIPT", car) == true
+end
+
+local function near_plane(car)
+  if not vh.model_key or not native("ENTITY::IS_ENTITY_IN_AIR", car) then return false end
+  local ok, model = pcall(vh.model_key, car)
+  if not ok or not model or model==0 then return false end
+  local checked, plane = pcall(vh.native, "VEHICLE::_0x535078529427C5E3", model)
+  return checked and plane == true
+end
+
+local function vehicle_candidate(car, ped, marked_plane)
+  if not valid_car(car) then return end
+  local own = native("PED::GET_VEHICLE_PED_IS_USING", ped, false)
+  if own and car == own then return end
+  local p = native("ENTITY::GET_ENTITY_COORDS", ped, true)
+  local c = native("ENTITY::GET_ENTITY_COORDS", car, true)
+  if not p or not c then return end
+  local dx, dy, dz = c.x - p.x, c.y - p.y, c.z - p.z
+  -- Only the native bridge's line-of-sight plane hit grants extended range.
+  local reach = marked_plane and PLANE_REACH or 65
+  if not (dx*dx+dy*dy+dz*dz <= reach*reach) then return end
+  if marked_plane or near_plane(car) then
+    if not eligible_plane(car) then return end
+    local point = plane_anchor(p)
+    if point then return car,c,point end
+    if marked_plane then return end
+  end
+  return car, c
+end
+
 local function get_aimed_car(player_index, ped)
   local found = native("PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT", player_index,
     aim_result)
   if not found then
     found = native("PLAYER::GET_PLAYER_TARGET_ENTITY", player_index, aim_result)
   end
-  if not found then return nil end
-  local car = aim_result:entity(0)
-  if not valid_car(car) then return nil end
-  local own = native("PED::GET_VEHICLE_PED_IS_USING", ped, false)
-  if own and car == own then return nil end
-  local p = native("ENTITY::GET_ENTITY_COORDS", ped, true)
-  local c = native("ENTITY::GET_ENTITY_COORDS", car, true)
-  if not p or not c then return nil end
-  local dx, dy, dz = c.x - p.x, c.y - p.y, c.z - p.z
-  if dx * dx + dy * dy + dz * dz > 65 * 65 then return nil end
-  return car, c
+  if found then return vehicle_candidate(aim_result:entity(0), ped, false) end
 end
 
 vh.on("jamie.magneto.aimhit", function(_, packet)
-  if not active or target or not pending_nonce or type(packet) ~= "string" then return end
+  if not active or target or group_mode or menu_open or show_settings or wait_for_aim_release or
+      not pending_nonce or type(packet) ~= "string" or #packet > 65 then return end
+  local age = vh.ticks()-last_aim_request
+  if age < 0 or age > RAY_MAX_AGE then return end
+  local plane = packet:sub(-6) == ",plane"
+  if plane and ped_mode then return end
+  if plane then packet=packet:sub(1,-7) end
   local nonce, a, b = packet:match("^(%d+),([%x]+),([%x]+)$")
   if nonce ~= pending_nonce or not a or #a ~= 16 or #b ~= 16 then return end
   local first, second = tonumber(a, 16), tonumber(b, 16)
-  if not first or not second then return end
+  if not first or not second or (first==0 and second==0) then return end
   ray_result:set_i64(0, first)
   ray_result:set_i64(8, second)
   pending_ray = ray_result:entity(0)
+  pending_plane = plane
   pending_nonce = nil
 end)
 
 local function get_ray_car(ped)
-  local car = pending_ray
-  pending_ray = nil
-  if not valid_car(car) then return nil end
-  local own = native("PED::GET_VEHICLE_PED_IS_USING", ped, false)
-  if own and car == own then return nil end
-  local p = native("ENTITY::GET_ENTITY_COORDS", ped, true)
-  local c = native("ENTITY::GET_ENTITY_COORDS", car, true)
-  if not p or not c then return nil end
-  local dx, dy, dz = c.x-p.x, c.y-p.y, c.z-p.z
-  if dx*dx+dy*dy+dz*dz > 65*65 then return nil end
-  return car, c
+  local car, plane = pending_ray, pending_plane
+  pending_ray, pending_plane = nil, nil
+  if car and vh.ticks()-last_aim_request <= RAY_MAX_AGE then
+    return vehicle_candidate(car, ped, plane)
+  end
 end
 
-local function acquire_car(car, pos, source)
+local function acquire_car(car, pos, source, point)
   target = car
   keep_car(car, source)
   car_key = string.format("%016x,%016x", source:i64(0), source:i64(8))
   start_z = pos.z
-  anchor = {x = pos.x, y = pos.y, z = pos.z + HEIGHTS[height_choice]}
+  anchor = point or {x = pos.x, y = pos.y, z = pos.z + HEIGHTS[height_choice]}
   lift_locked = false
-  pending_nonce, pending_ray = nil, nil
+  clear_ray()
   last_held = vh.ticks()
   vh.emit("jamie.magneto.held", car_key)
   -- TornadoPhysics relinquishes the car on this event. Clear its previous
   -- multiplier here before enabling any squeeze on the same frame.
   native("VEHICLE::_0x900563B76B45FEF7", target, 1.0)
-  vh.notify("Magneto  R1 crush   D-pad Down trains   R2 throw")
+  if anchor.plane then
+    native("PHYSICS::ACTIVATE_PHYSICS", car)
+    vh.notify("Magneto  Plane locked   Hold L2 to pull")
+  else
+    vh.notify("Magneto  R1 crush   D-pad Down trains   R2 throw")
+  end
 end
 
 local function throw_car()
@@ -637,7 +693,7 @@ local function lift_car(dt, now, pressing, pos, drift)
   end
   impulse = nil
   local tether = not anchor.range or (not anchor.moving and drift < 4.8 and (train or now-last_impulse<450))
-  if lift_locked and tether and drift > 1.1 and now - last_impulse > 110 then
+  if lift_locked and tether and not anchor.plane and drift > 1.1 and now - last_impulse > 110 then
     native("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", target, anchor,
       true, true, false, -1.0)
     native("ENTITY::SET_ENTITY_VELOCITY", target, {x=0,y=0,z=0})
@@ -797,7 +853,7 @@ local function refresh_page()
   page:info("LB + D-pad Down: switch between peds and vehicles")
   page:info("LB + Y: group mode. Hold L2 to lift nearby vehicles and R1 to crush.")
   page:info("Follow crosshair is in LB + Up. Turn it off to use fixed lift height.")
-  page:info("Draw a pistol and aim at a car to lift it")
+  page:info("Aim a pistol with L2 to lift a car or pull in an airborne plane.")
   page:info("Hold L2 + R1 to crush. Release aim to drop.")
   page:info("Tap D-pad Down for trains or R2 to throw at 300 mph")
   page_dirty = false
@@ -806,6 +862,7 @@ refresh_page()
 
 vh.on("menu_opened", function()
   menu_open = true
+  clear_ray()
   close_settings()
 end)
 vh.on("menu_closed", function() menu_open = false end)
@@ -918,7 +975,7 @@ vh.on_frame(function()
   if (pad or mouse) and not aim_held then
     release_car()
     vh.draw.text(group_mode and "MAGNETO  Hold L2 to lift nearby vehicles" or
-      ped_mode and "MAGNETO  Aim at a pedestrian" or "MAGNETO  Aim at a car",
+      ped_mode and "MAGNETO  Aim at a pedestrian" or "MAGNETO  Aim at a car or plane",
       0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
@@ -929,26 +986,26 @@ vh.on_frame(function()
 
   if group_mode then group_hold(now, pressing) return end
   if ped_mode then
-    local candidate = pending_ray
-    pending_ray = nil
+    local candidate = now-last_aim_request <= RAY_MAX_AGE and pending_ray or nil
+    pending_ray, pending_plane = nil, nil
     if update_ped(player_index, ped, now, dt, pressing, candidate) then
       pending_nonce = nil
     elseif not wait_for_aim_release then
       if now - last_aim_request >= 200 then
         pending_nonce, last_aim_request = tostring(now), now
-        vh.emit("jamie.magneto.aim", pending_nonce)
+        vh.emit("jamie.magneto.aim", pending_nonce..",ped")
       end
       vh.draw.text("MAGNETO  Aim at a pedestrian on foot", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     end
     return
   end
   if not target then
-    local car, pos = get_aimed_car(player_index, ped)
+    local car, pos, point = get_aimed_car(player_index, ped)
     if car then
-      acquire_car(car, pos, aim_result)
+      acquire_car(car, pos, aim_result, point)
     else
-      car, pos = get_ray_car(ped)
-      if car then acquire_car(car, pos, ray_result) end
+      car, pos, point = get_ray_car(ped)
+      if car then acquire_car(car, pos, ray_result, point) end
     end
     if not target and now - last_aim_request >= 200 then
       pending_nonce = tostring(now)
@@ -957,16 +1014,24 @@ vh.on_frame(function()
     end
   end
   if not target then
-    vh.draw.text("MAGNETO  Aim at a car", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
+    vh.draw.text("MAGNETO  Aim at a car or plane", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
   if not valid_car(target) then release_car() return end
+  local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
+  if not pos then release_car() return end
+  local plane_distance
+  if anchor.plane then
+    local origin = native("ENTITY::GET_ENTITY_COORDS", ped, true)
+    if not origin or target == native("PED::GET_VEHICLE_PED_IS_USING", ped, false) or
+        not eligible_plane(target) then release_car(true) return end
+    plane_distance = math.sqrt((origin.x-pos.x)^2+(origin.y-pos.y)^2+(origin.z-pos.z)^2)
+    if not (plane_distance <= PLANE_REACH) then release_car() return end
+  end
   if now - last_held >= 100 then
     last_held = now
     vh.emit("jamie.magneto.held", car_key)
   end
-  local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
-  if not pos then release_car() return end
   if train and (train.kick or train.catch or (train.free_until and now < train.free_until)) then
     anchor.moving = false
   else
@@ -974,6 +1039,19 @@ vh.on_frame(function()
   end
   local drift = math.sqrt((anchor.x-pos.x)^2 + (anchor.y-pos.y)^2 + (anchor.z-pos.z)^2)
   local centered = drift <= 0.50 and (anchor.range ~= nil or pos.z > start_z + 1.35)
+  if anchor.pulling then
+    if not centered or plane_distance > 65 then
+      -- Ramp up to cruise, then ease out with the distance remaining. Use
+      -- velocity alone, with no changes to the plane's permanent speed cap.
+      local limit = math.min(260, 55+0.40*(now-anchor.pulling), 5.0*drift)
+      native("ENTITY::SET_ENTITY_VELOCITY", target, seek_velocity(anchor,pos,dt,limit))
+      native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
+      vh.draw.text(string.format("MAGNETO  Pulling plane   %.0f m   Hold L2", plane_distance),
+        0.02,0.10,0.024,0xA7E4FFFF,0)
+      return
+    end
+    anchor.pulling = nil
+  end
   if centered then lift_locked = true end
   if lt and down then vh.block_input("pad") end
   if throw and lift_locked and (anchor.range or pos.z > start_z + 1.35) then throw_car() return end
@@ -1001,7 +1079,8 @@ vh.on_frame(function()
     press_status == "armed" and "Crushing" or
     press_status == "failed" and "Impacts unavailable" or
     now - last_ready > 3000 and "Press Insert to reload" or "Positioning"
-  vh.draw.text("MAGNETO  " .. label .. (pressing and string.format("  %.0f%%", pressure * 100) or ""),
+  local prefix = anchor.plane and string.format("MAGNETO  Plane %.0f m   ",plane_distance) or "MAGNETO  "
+  vh.draw.text(prefix .. label .. (pressing and string.format("  %.0f%%", pressure * 100) or ""),
     0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
 end)
 
@@ -1012,4 +1091,4 @@ vh.on_unload(function()
   dropped = nil
 end)
 
-vh.log("Magneto 0.2.9 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")
+vh.log("Magneto 0.2.10 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")

@@ -3,15 +3,16 @@
 Lift, move and crush vehicles in GTA VI story mode. Hold a car in your
 crosshair, throw it down the road or send two freight trains at it. Group
 mode lifts nearby vehicles together. Ped mode targets individual NPCs.
+Aim at an airborne plane to pull it out of the sky in single vehicle mode.
 
-**Version 0.2.9 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
+**Version 0.2.10 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
 
-[Download Magneto 0.2.9 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.9/Magneto-v0.2.9-win64.zip)
+[Download Magneto 0.2.10 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.10/Magneto-v0.2.10-win64.zip)
 
 ## Install
 
 1. Set up [ViceHook](https://github.com/0x000NULL/vicehook) with ViceLua enabled.
-2. Download **Magneto-v0.2.9-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
+2. Download **Magneto-v0.2.10-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
    Extract it into the game root so its `mods` folder merges with yours.
    Back up any edits to `ped_effects.ini` before updating.
 3. Launch story mode. If the game is already running, **Insert** reloads
@@ -53,6 +54,23 @@ hovering. Release aim to drop it.
 
 **Keyboard and mouse** — Toggle with **F18**. Hold the right mouse button
 to lift and add the middle mouse button to crush.
+
+### Grab a plane
+
+1. Turn on Magneto with **L1 / LB + D-pad Left**. Use single vehicle mode
+   with **Group** and **Ped** off. Draw a pistol.
+2. Hold **L2 / LT** and aim slightly above the horizon at the plane itself.
+   Keep the crosshair close to the fuselage. Aim assist checks within
+   3.5 degrees of the crosshair and needs a clear line of sight.
+3. When **Plane locked** appears, keep holding aim. Watch the distance
+   decrease as the plane approaches a point about 50 m ahead of you.
+   With **Follow crosshair** off, that point stays where you first aimed.
+4. Once the normal controls appear, hold **R1 / RB** to crush or tap
+   **R2 / RT** to throw. Release aim at any time to drop the plane.
+
+The search reaches up to 2.5 km for airborne planes the game has loaded as
+vehicles. Sky scenery, contrails and mission planes cannot be grabbed this
+way. The normal vehicle range stays at 65 m.
 
 ### Crush a car between two trains
 
@@ -101,7 +119,7 @@ Group mode always uses the fixed height. Opening settings drops the target.
 ### Troubleshooting
 
 - **Waiting for the plugin** — Check the file layout and look for
-  `MagnetoPress 0.2.9 started` in `mods/ViceHook.log`.
+  `MagnetoPress 0.2.10 started` in `mods/ViceHook.log`.
 - **The pistol still fires** — If using Kerosene, turn off **World →
   Restricted Areas → Use Weapons**. Magneto leaves your ammunition alone.
 - **Missing ped effects** — Check `ped_effects.ini` is installed and look
@@ -148,3 +166,9 @@ their [MIT notice](vendor/OverkillVI/LICENSES/VISE-MIT.txt).
 Particle names came from [Chainsaw Weapon](https://github.com/fxceless/bbc-mods/blob/main/mods/chainsaw/src/chainsaw.rs)
 and [VI Explorer](https://six.mics.dev/effects). Vehicle tuning uses the
 [VISE vehicle controls reference](https://github.com/letilav0/VISE/blob/main/docs/re-deep/vehicle-physics-controls-1.0.2.1.md).
+
+Magneto uses selected [ViceHook SDK](https://github.com/0x000NULL/vicehook)
+wrappers and native names derived from the ScriptHook VI GTA VI NativeDB.
+See the [MIT license](VICEHOOK-MIT.txt) and [upstream notices](VICEHOOK-NOTICE.md)
+for attribution and the NativeDB [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) terms.
+The fixed-wing model keys were checked against the Kerosene vehicle list.
