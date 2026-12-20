@@ -430,7 +430,11 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
   return true
 end
 
-local function release_car(skip_brake)
+local function release_car(skip_brake, reason)
+  if anchor and anchor.plane then
+    vh.log(string.format("Magneto plane released (%s) after %d ms at %.0f m",
+      reason or "mode or menu", vh.ticks()-anchor.started, anchor.distance or -1))
+  end
   release_ped()
   stop_group()
   stop_press()
@@ -638,11 +642,68 @@ local function acquire_car(car, pos, source, point)
   -- multiplier here before enabling any squeeze on the same frame.
   native("VEHICLE::_0x900563B76B45FEF7", target, 1.0)
   if anchor.plane then
+    anchor.started = last_held
     native("PHYSICS::ACTIVATE_PHYSICS", car)
+    anchor.physics = native("ENTITY::DOES_ENTITY_HAVE_PHYSICS", car)
+    vh.log("Magneto plane locked "..car_key.." physics="..tostring(anchor.physics))
     vh.notify("Magneto  Plane locked   Hold L2 to pull")
   else
     vh.notify("Magneto  R1 crush   D-pad Down trains   R2 throw")
   end
+end
+
+-- A distant traffic plane can have a live vehicle handle but ignore velocity.
+-- Measure progress along the previous command so turning the camera does
+-- not look like a stall. Leave planes with working physics on normal flight.
+local function pull_plane(a, pos, now, dt, drift)
+  local speed = math.min(260,55+0.40*(now-a.pulling),5.0*drift)
+  local v = seek_velocity(a,pos,dt,speed)
+  local step = math.min(dt,0.065)
+  if not a.guided then
+    if a.prev and step>0 then
+      local old, vel = a.prev, a.velocity
+      local moved = (pos.x-old.x)*vel.x+(pos.y-old.y)*vel.y+(pos.z-old.z)*vel.z
+      local expected = (vel.x^2+vel.y^2+vel.z^2)*step
+      a.slow = moved < 0.35*expected and (a.slow or 0)+step or 0
+    end
+    if a.physics == false or (a.slow or 0) >= 0.09 then
+      a.guided = true
+      vh.log(string.format("Magneto plane switching to position control at %.0f m",a.distance))
+    end
+  end
+  if a.guided then
+    -- Advance the same aircraft in small increments. Keep the previous
+    -- commanded position through minor autopilot drift, never a large jump.
+    local base = a.command or pos
+    if (base.x-pos.x)^2+(base.y-pos.y)^2+(base.z-pos.z)^2 > (100*step)^2 then base=pos end
+    local delta = seek_velocity(a,base,step,math.min(260,55+0.40*(now-a.pulling)))
+    local point = {x=base.x+delta.x*step,y=base.y+delta.y*step,z=base.z+delta.z*step}
+    native("ENTITY::SET_ENTITY_VELOCITY",target,{x=0,y=0,z=0})
+    native("ENTITY::SET_ENTITY_COORDS_NO_OFFSET",target,point,true,true,false,-1.0)
+    a.command = point
+    if not a.woke and a.distance < 150 then
+      native("PHYSICS::ACTIVATE_PHYSICS",target)
+      a.woke = true
+    end
+    if not a.sample or drift < a.sample-0.25 then
+      a.sample,a.progress = drift,now
+    elseif now-a.progress>1800 and (a.distance>120 or not a.moving) then
+      vh.notify("Magneto  Plane resisted movement. Release L2 to retry.")
+      release_car(true,"position rejected")
+      wait_for_aim_release = true
+      return
+    end
+  else
+    native("ENTITY::SET_ENTITY_VELOCITY",target,v)
+    a.prev,a.velocity = pos,v
+  end
+  native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY",target,{x=0,y=0,z=0})
+  if not a.next_log or now>=a.next_log then
+    vh.log(string.format("Magneto plane pulling %.0f m (%s)",a.distance,a.guided and "position" or "velocity"))
+    a.next_log=now+1000
+  end
+  vh.draw.text(string.format("MAGNETO  Pulling plane   %.0f m   Hold L2", a.distance),
+    0.02,0.10,0.024,0xA7E4FFFF,0)
 end
 
 local function throw_car()
@@ -654,7 +715,7 @@ local function throw_car()
   -- This build reports camera angles in radians. Release the hover and
   -- impact controllers before writing the final throw velocity.
   local car = target
-  release_car()
+  release_car(false,"throw")
   wait_for_aim_release = true
   native("ENTITY::SET_ENTITY_MAX_SPEED", car, THROW_SPEED)
   native("ENTITY::SET_ENTITY_VELOCITY", car,
@@ -904,7 +965,7 @@ vh.on_frame(function()
   if not active then return end
 
   local ped, player_index = get_player()
-  if not ped or player_index == nil then release_car() return end
+  if not ped or player_index == nil then release_car(false,"player missing") return end
   local pistol = holding_pistol(ped)
   if pistol then
     -- Kerosene can intercept DISABLE_PLAYER_FIRING for its gun modes, so
@@ -947,7 +1008,7 @@ vh.on_frame(function()
   if show_settings then draw_settings() return end
   if settings_combo then vh.block_input("pad") return end
   if not pistol then
-    release_car()
+    release_car(false,"pistol unavailable")
     vh.draw.text("MAGNETO  Draw a pistol", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
@@ -973,14 +1034,14 @@ vh.on_frame(function()
     end
   end
   if (pad or mouse) and not aim_held then
-    release_car()
+    release_car(false,"aim released")
     vh.draw.text(group_mode and "MAGNETO  Hold L2 to lift nearby vehicles" or
       ped_mode and "MAGNETO  Aim at a pedestrian" or "MAGNETO  Aim at a car or plane",
       0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
   if not (pad or mouse) and not native("PLAYER::IS_PLAYER_FREE_AIMING", player_index) then
-    release_car()
+    release_car(false,"no aim input")
     return
   end
 
@@ -1017,16 +1078,19 @@ vh.on_frame(function()
     vh.draw.text("MAGNETO  Aim at a car or plane", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
-  if not valid_car(target) then release_car() return end
+  if not valid_car(target) then release_car(true,"vehicle gone") return end
   local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
-  if not pos then release_car() return end
+  if not pos then release_car(false,"no position") return end
   local plane_distance
   if anchor.plane then
     local origin = native("ENTITY::GET_ENTITY_COORDS", ped, true)
-    if not origin or target == native("PED::GET_VEHICLE_PED_IS_USING", ped, false) or
-        not eligible_plane(target) then release_car(true) return end
+    if not origin or target == native("PED::GET_VEHICLE_PED_IS_USING", ped, false) then
+      release_car(true,"player position or vehicle") return
+    end
+    if not eligible_plane(target) then release_car(true,"ownership or attachment") return end
     plane_distance = math.sqrt((origin.x-pos.x)^2+(origin.y-pos.y)^2+(origin.z-pos.z)^2)
-    if not (plane_distance <= PLANE_REACH) then release_car() return end
+    anchor.distance = plane_distance
+    if not (plane_distance <= PLANE_REACH) then release_car(false,"out of range") return end
   end
   if now - last_held >= 100 then
     last_held = now
@@ -1038,18 +1102,27 @@ vh.on_frame(function()
     follow_aim(anchor, pos, now, false)
   end
   local drift = math.sqrt((anchor.x-pos.x)^2 + (anchor.y-pos.y)^2 + (anchor.z-pos.z)^2)
+  -- Traffic AI can advance the aircraft between our last correction and
+  -- this frame. Verify the final short step immediately so a plane moving
+  -- a metre per tick can actually transfer to the normal R1/R2 controls.
+  if anchor.guided and plane_distance<=65 and drift>0.50 and
+      drift<=math.min(7.5,dt*165) and not train and not impulse and now-last_impulse>110 then
+    local point = {x=anchor.x,y=anchor.y,z=anchor.z}
+    native("ENTITY::SET_ENTITY_COORDS_NO_OFFSET",target,point,true,true,false,-1.0)
+    local placed = native("ENTITY::GET_ENTITY_COORDS",target,true)
+    if placed then
+      pos = placed
+      drift = math.sqrt((anchor.x-pos.x)^2 + (anchor.y-pos.y)^2 + (anchor.z-pos.z)^2)
+      anchor.command = point
+    end
+  end
   local centered = drift <= 0.50 and (anchor.range ~= nil or pos.z > start_z + 1.35)
   if anchor.pulling then
     if not centered or plane_distance > 65 then
-      -- Ramp up to cruise, then ease out with the distance remaining. Use
-      -- velocity alone, with no changes to the plane's permanent speed cap.
-      local limit = math.min(260, 55+0.40*(now-anchor.pulling), 5.0*drift)
-      native("ENTITY::SET_ENTITY_VELOCITY", target, seek_velocity(anchor,pos,dt,limit))
-      native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
-      vh.draw.text(string.format("MAGNETO  Pulling plane   %.0f m   Hold L2", plane_distance),
-        0.02,0.10,0.024,0xA7E4FFFF,0)
+      pull_plane(anchor,pos,now,dt,drift)
       return
     end
+    vh.log(string.format("Magneto plane arrived at %.0f m",plane_distance))
     anchor.pulling = nil
   end
   if centered then lift_locked = true end
@@ -1091,4 +1164,4 @@ vh.on_unload(function()
   dropped = nil
 end)
 
-vh.log("Magneto 0.2.10 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")
+vh.log("Magneto 0.2.11 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")

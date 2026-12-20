@@ -133,7 +133,7 @@ vh.native=function(name,...)
   if name=="ENTITY::GET_ENTITY_COORDS" then
     return {x=args[1].x,y=args[1].y,z=args[1].z}
   end
-  if name=="ENTITY::SET_ENTITY_COORDS_NO_OFFSET" then
+  if name=="ENTITY::SET_ENTITY_COORDS_NO_OFFSET" and not args[1].refuse_position then
     args[1].x,args[1].y,args[1].z=args[2].x,args[2].y,args[2].z
   end
 end
@@ -826,6 +826,129 @@ assert(last_call("ENTITY::SET_ENTITY_MAX_SPEED").args[2]==134.112)
 local v=last_call(vname).args[2]
 assert(math.abs(math.sqrt(v.x^2+v.y^2+v.z^2)-134.112)<0.01)
 ''')
+
+# A distant jet can keep its scripted flight path or ignore all velocity
+# writes. Simulate both, plus letting go while position corrections run.
+for flight in ("outbound", "stationary", "cancel", "persistent"):
+    lua = load_mod()
+    lua.globals().flight = flight
+    lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=0}
+camera_rot.x=math.pi/6
+local cos=math.cos(camera_rot.x)
+car.x,car.y,car.z=0,1341*cos,670.5
+car.airborne,car.plane=true,true
+local function range() return math.sqrt(car.x^2+car.y^2+car.z^2) end
+local function error_to_hold() return math.sqrt(car.x^2+(car.y-50*cos)^2+(car.z-24.95)^2) end
+local coords="ENTITY::SET_ENTITY_COORDS_NO_OFFSET"
+local velocity="ENTITY::SET_ENTITY_VELOCITY"
+local angular="ENTITY::SET_ENTITY_ANGULAR_VELOCITY"
+local spawns=0
+vh.spawn_vehicle=function() spawns=spawns+1 end
+pad_state={lt=1}
+ray_entity=car
+frame(100)
+local nonce=last_call("jamie.magneto.aim").args[1]
+hooks["jamie.magneto.aimhit"](nil,nonce..",c900111122223333,0000444455556666,plane")
+local at,corrections,arrived,previous=100,0,false,error_to_hold()
+for step=1,200 do
+  at=at+50
+  local x,y,z,offset=car.x,car.y,car.z,#calls
+  frame(at)
+  if step==1 then
+    assert(car.kept and math.abs(range()-1341)<0.01)
+    car.mission=true -- pinned by our own script
+  end
+  local travel=0
+  for i=offset+1,#calls do
+    local call=calls[i]
+    assert(call.name~="VEHICLE::CREATE_VEHICLE" and call.name~="ENTITY::DELETE_ENTITY")
+    if call.name==coords then
+      assert(call.args[1]==car)
+      local p=call.args[2]
+      local delta=math.sqrt((p.x-x)^2+(p.y-y)^2+(p.z-z)^2)
+      travel=travel+delta
+      if delta>0 then corrections=corrections+1 end
+      x,y,z=p.x,p.y,p.z
+    end
+  end
+  assert(travel<25, "unbounded 50 ms plane correction")
+  if flight=="cancel" and corrections>=6 then
+    assert(range()>500)
+    break
+  end
+  if last_call("text").args[1]:find("R1 crush") then
+    assert(error_to_hold()<0.6 and math.abs(range()-50)<0.6)
+    arrived=true
+    break
+  end
+  if step%20==0 then
+    assert(error_to_hold()<previous, flight.." plane stalled at "..range().." m")
+    previous=error_to_hold()
+  end
+  if flight=="outbound" or flight=="persistent" then
+    if range()>100 or flight=="persistent" then
+      -- At 30 m/s the AI flies another 1.5 m per frame, ignoring velocity.
+      car.x,car.y=car.x+0.9,car.y+1.2
+    else
+      local v=last_call(velocity).args[2]
+      car.x,car.y,car.z=car.x+0.05*v.x,car.y+0.05*v.y,car.z+0.05*v.z
+    end
+  end
+end
+assert(spawns==0 and count_calls("jamie.magneto.aim")==1)
+assert(corrections>=6 and (flight=="cancel" or arrived), flight.." did not complete in 10 seconds")
+if flight=="persistent" then
+  for _=1,12 do
+    car.x,car.y=car.x+0.9,car.y+1.2
+    at=at+50
+    frame(at)
+    assert(error_to_hold()<0.6 and last_call("text").args[1]:find("R1 crush"))
+  end
+end
+local n=count_calls(coords)
+pad_state.lt=0
+frame(at+50)
+local v=last_call(velocity).args[2]
+assert(v.x==0 and v.y==0 and v.z==0 and count_calls(coords)==n)
+if flight=="cancel" then assert(count_calls("ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED")==1) end
+local pushes,turns,held=count_calls(velocity),count_calls(angular),count_calls("jamie.magneto.held")
+for t=at+100,at+1000,50 do frame(t) end
+assert(count_calls(coords)==n and count_calls(velocity)==pushes and count_calls(angular)==turns)
+assert(count_calls("jamie.magneto.held")==held)
+''')
+# If the simulation rejects both velocity and coordinates, fail cleanly.
+# Holding L2 must not start another capture loop after the failed pull.
+for distance in (1341, 53):
+    lua = load_mod()
+    lua.globals().refused_distance = distance
+    lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=0}
+camera_rot.x=math.pi/6
+ray_entity=car
+pad_state={lt=1}
+frame(100)
+hooks["jamie.magneto.aimhit"](nil,"100,c900111122223333,0000444455556666,plane")
+car.refuse_position=true
+for t=150,3100,50 do
+  car.x,car.y,car.z=0,refused_distance*math.cos(camera_rot.x),refused_distance*0.5
+  frame(t)
+end
+local coords="ENTITY::SET_ENTITY_COORDS_NO_OFFSET"
+local writes=count_calls(coords)
+assert(writes>0 and count_calls("ENTITY::SET_ENTITY_AS_NO_LONGER_NEEDED")==1)
+assert(count_calls("jamie.magneto.aim")==1 and notes[#notes]:find("resisted"))
+frame(3200)
+assert(count_calls(coords)==writes and count_calls("jamie.magneto.aim")==1)
+pad_state.lt=0
+frame(3250)
+pad_state.lt=1
+frame(3300)
+assert(count_calls("jamie.magneto.aim")==2)
+''')
+print("Plane fallback against scripted flight and stationary physics, step limits, rejection and cancellation passed")
 
 for case in ("ordinary", "direct_far", "old_nonce", "old_reply", "delayed_frame", "own", "mission",
              "attached", "ped", "too_far", "release", "menu", "settings", "switch", "missing_camera"):

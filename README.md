@@ -5,14 +5,14 @@ crosshair, throw it down the road or send two freight trains at it. Group
 mode lifts nearby vehicles together. Ped mode targets individual NPCs.
 Aim at an airborne plane to pull it out of the sky in single vehicle mode.
 
-**Version 0.2.10 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
+**Version 0.2.11 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
 
-[Download Magneto 0.2.10 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.10/Magneto-v0.2.10-win64.zip)
+[Download Magneto 0.2.11 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.11/Magneto-v0.2.11-win64.zip)
 
 ## Install
 
 1. Set up [ViceHook](https://github.com/0x000NULL/vicehook) with ViceLua enabled.
-2. Download **Magneto-v0.2.10-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
+2. Download **Magneto-v0.2.11-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
    Extract it into the game root so its `mods` folder merges with yours.
    Back up any edits to `ped_effects.ini` before updating.
 3. Launch story mode. If the game is already running, **Insert** reloads
@@ -29,7 +29,9 @@ mods/
         └── licenses/
 ```
 
-Use the Lua files and plugin from the same version. The source ZIP on
+This release pairs Lua 0.2.11 with the unchanged MagnetoPress 0.2.10.
+If 0.2.10 is already running, updating the Lua script and manifest is enough.
+Turn Magneto back on after the script reloads. The source ZIP on
 GitHub requires a build. Magneto starts switched off in vehicle mode.
 To uninstall, drop any held targets, exit the game, remove
 `mods/MagnetoPress.asi` and move `mods/scripts/magneto` outside the game.
@@ -59,7 +61,7 @@ to lift and add the middle mouse button to crush.
 
 1. Turn on Magneto with **L1 / LB + D-pad Left**. Use single vehicle mode
    with **Group** and **Ped** off. Draw a pistol.
-2. Hold **L2 / LT** and aim slightly above the horizon at the plane itself.
+2. Hold **L2 / LT** and aim at the plane itself above the horizon.
    Keep the crosshair close to the fuselage. Aim assist checks within
    3.5 degrees of the crosshair and needs a clear line of sight.
 3. When **Plane locked** appears, keep holding aim. Watch the distance
@@ -67,6 +69,10 @@ to lift and add the middle mouse button to crush.
    With **Follow crosshair** off, that point stays where you first aimed.
 4. Once the normal controls appear, hold **R1 / RB** to crush or tap
    **R2 / RT** to throw. Release aim at any time to drop the plane.
+
+For a plane 1.3 km away, allow about six seconds while holding aim. If the
+plane ignores the first pull, Magneto moves the same vehicle toward you in
+small steps. If the game blocks movement, release aim and try again.
 
 The search reaches up to 2.5 km for airborne planes the game has loaded as
 vehicles. Sky scenery, contrails and mission planes cannot be grabbed this
