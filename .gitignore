@@ -1,0 +1,39 @@
+# Local builds and packaged releases
+/build*/
+/out/
+/dist/
+/stage/
+/package/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Testing/
+/CMakeUserPresets.json
+*.asi
+*.dll
+*.exe
+*.exp
+*.lib
+*.obj
+*.pdb
+*.zip
+
+# Game settings, logs and temporary files
+/mods/
+store.json
+store.json.*
+*.log
+*.tmp
+*.bak
+*.dmp
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local IDE files
+.vs/
+*.user
+*.suo
+Thumbs.db
+.DS_Store

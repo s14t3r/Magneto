@@ -1,0 +1,144 @@
+# Magneto
+
+Lift, move and crush vehicles in GTA VI story mode. Hold a car in your
+crosshair, throw it down the road or send two freight trains at it. Group
+mode lifts nearby vehicles together. Ped mode targets individual NPCs.
+
+**Version 0.2.8 · Windows x64 · GTA VI 1.0.2.1 · ViceHook 0.27.1**
+
+[Download Magneto 0.2.8 for Windows](https://github.com/s14t3r/Magneto/releases/download/v0.2.8/Magneto-v0.2.8-win64.zip)
+
+## Install
+
+1. Set up [ViceHook](https://github.com/0x000NULL/vicehook) with ViceLua enabled.
+2. Download **Magneto-v0.2.8-win64.zip** from [Releases](https://github.com/s14t3r/Magneto/releases/latest).
+   Extract it into the game root so its `mods` folder merges with yours.
+   Back up any edits to `ped_effects.ini` before updating.
+3. Launch story mode. If the game is already running, **Insert** reloads
+   all ViceHook plugins. Release any held targets first.
+
+```text
+mods/
+├── MagnetoPress.asi
+└── scripts/
+    └── magneto/
+        ├── main.lua
+        ├── manifest.ini
+        ├── ped_effects.ini
+        └── licenses/
+```
+
+Use the Lua files and plugin from the same version. The source ZIP on
+GitHub requires a build. Magneto starts switched off in vehicle mode.
+To uninstall, drop any held targets, exit the game, remove
+`mods/MagnetoPress.asi` and move `mods/scripts/magneto` outside the game.
+Keep `store.json` if you want to restore your settings later.
+
+## Controls
+
+Draw a pistol and toggle Magneto on. Aim at a vehicle within 65 m, wait
+for it to rise, then hold the crush button. Release crush to keep it
+hovering. Release aim to drop it.
+
+| Action | PlayStation | Xbox |
+| --- | --- | --- |
+| Toggle Magneto | L1 + D-pad Left | LB + D-pad Left |
+| Open or close settings | L1 + D-pad Up | LB + D-pad Up |
+| Switch between vehicles and pedestrians | L1 + D-pad Down | LB + D-pad Down |
+| Toggle group mode | L1 + Triangle | LB + Y |
+| Lift and hold | Hold L2 | Hold LT |
+| Crush while aiming | Hold R1 | Hold RB |
+| Throw one vehicle | L2 + tap R2 | LT + tap RT |
+| Call two trains | L2 + tap D-pad Down | LT + tap D-pad Down |
+
+**Keyboard and mouse** — Toggle with **F18**. Hold the right mouse button
+to lift and add the middle mouse button to crush.
+
+### Crush a car between two trains
+
+1. Stand at least 6 m from a car in an open area. Switch on Magneto with
+   **L1 / LB + D-pad Left**. Leave Group and Ped modes off.
+2. Hold **L2 / LT** until the car lifts and settles. Tap **D-pad Down**
+   once without holding L1 / LB. Keep aiming steadily for about four seconds.
+3. Two trains approach from opposite sides at up to 150 mph each. After
+   impact they close on the car's centre and hold for half a second.
+   Release aim to cancel. There is a four-second cooldown.
+
+**Train contacts 2/2** means each train hit the car. **Noses touched**
+also confirms that the game registered the trains touching each other at
+the car's centre. Some vehicles keep a gap between the trains even when
+both hit. Check `mods/ViceHook.log` for the measured gap and body health.
+
+### Modes and settings
+
+- **Vehicle** — Pressure builds over eight seconds. Set **Max deformation**
+  from 1 to 64 (default 48). When you stop crushing, the car's deformation
+  scale returns to 1. Dents remain. The vehicle's collision model determines
+  how much it bends.
+- **Throw** — Let the car settle, then tap **R2 / RT** while holding aim.
+  The mod requests 300 mph. The game controls actual speed and damage.
+- **Group** — Lift up to 32 vehicles. Set the pickup radius from 15 to 60 m
+  (default 35 m). Hold crush to drive them together in pairs. An extra
+  vehicle joins a nearby pair. Your own vehicle, mission vehicles, trains
+  and attached vehicles are excluded.
+- **Ped** — Toggle with **L1 / LB + D-pad Down**, then release those buttons.
+  Hold **L2 / LT** on an ordinary NPC on foot. After the lift, keep holding
+  aim and **R1 / RB** until pressure reaches 100% (about four seconds).
+  This mode includes blood and dismemberment effects. Players, mission
+  characters and vehicle occupants are excluded. Release aim after a finish.
+
+Single targets follow the crosshair by default. Switch off **Follow
+crosshair** in settings to use a fixed height. The Magneto menu has
+**3 m**, **5 m** and **8 m** lift heights and a **Give pistol** action.
+Group mode always uses the fixed height. Opening settings drops the target.
+
+### Troubleshooting
+
+- **Waiting for the plugin** — Check the file layout and look for
+  `MagnetoPress 0.2.8 started` in `mods/ViceHook.log`.
+- **The pistol still fires** — If using Kerosene, turn off **World →
+  Restricted Areas → Use Weapons**. Magneto leaves your ammunition alone.
+- **Missing ped effects** — Check `ped_effects.ini` is installed and look
+  for `MagnetoPress: ped native calls ready` at startup in `mods/ViceHook.log`.
+  A `ped finish` line reports the particle count and result. A positive
+  result means the game accepted the request. Zero means it declined.
+  OverkillVI disables its finishing effect on an incompatible game build.
+  No separate OverkillVI or Chainsaw install is needed.
+
+## Build and test
+
+Use a **Visual Studio 2022 x64 Native Tools Command Prompt** with the C++
+workload, CMake 3.21 or newer and Ninja on PATH. Set `VICEHOOK_SDK`
+to the ViceHook 0.27.1 SDK directory containing `inc`, `lib` and `sim`.
+Run from the repository root.
+
+```bat
+set "VICEHOOK_SDK=C:\path\to\ViceHook\SDK"
+Build.cmd
+ctest --test-dir build-ninja --output-on-failure
+cmake --install build-ninja --prefix stage
+```
+
+Copy `stage\mods` to the game folder. Leave the test simulator in
+`build-ninja\vhsim`. To test the controls and
+Lua events, use Python with Lupa's Lua 5.4 runtime.
+
+```bat
+python -m pip install lupa
+python test_lua.py
+```
+
+The tests use simulated game calls. Verify controller input,
+collision response and visual effects in story mode.
+
+## License and credits
+
+Magneto by Jamie is distributed under [GPL-3.0-only](LICENSE).
+The bundled [OverkillVI 1.3.0](https://github.com/WinterMeat/OverkillVI/tree/2f1eb73c9ef3f297c81b40353c0fb52245494aa2)
+core by WinterMeat retains its [license](vendor/OverkillVI/LICENSE)
+and [credits](vendor/OverkillVI/CREDITS.md). Its VISE headers retain
+their [MIT notice](vendor/OverkillVI/LICENSES/VISE-MIT.txt).
+
+Particle names came from [Chainsaw Weapon](https://github.com/fxceless/bbc-mods/blob/main/mods/chainsaw/src/chainsaw.rs)
+and [VI Explorer](https://six.mics.dev/effects). Vehicle tuning uses the
+[VISE vehicle controls reference](https://github.com/letilav0/VISE/blob/main/docs/re-deep/vehicle-physics-controls-1.0.2.1.md).
