@@ -92,12 +92,54 @@ bool point(Entity ped,const char* name, Vector3& out) {
     out={p.x,p.y,p.z};
     return true;
 }
+int64_t cut_leg(Entity ped,Entity player,bool left,Vector3 centre) {
+    const auto* api=live ? overkill::gore_table() : nullptr;
+    if (!api || !api->bite || api->version!=1) return -1;
+    const OverkillHandle subject{ped.a,ped.b}, source{player.a,player.b};
+    // Start with the calf: it is far enough from the pelvis to avoid
+    // accidentally selecting Overkill's whole-body torso mask.
+    const char* bones[2]={left ? "SKEL_L_Calf" : "SKEL_R_Calf",
+                          left ? "SKEL_L_Thigh" : "SKEL_R_Thigh"};
+    for (unsigned i=0;i<2;++i) {
+        Vector3 site{};
+        if (!point(ped,bones[i],site)) continue;
+        const float dx=site.x-centre.x,dy=site.y-centre.y,dz=site.z-centre.z;
+        if (dx*dx+dy*dy+dz*dz>2.2f*2.2f) continue;
+        const OverkillVec3 target{site.x,site.y,site.z};
+        // No kill flag: the ped remains alive until the finish delay in Lua.
+        const auto result=api->bite(&subject,&source,&target,i ? 0.12f : 0.20f,0);
+        if (result>0)
+            overkill::g_inv.invoke_void(vise::natives::GRAPHICS::_ADD_BLOOD_POOLS_FOR_PED,
+                                        vise::NativeHandle{ped.a,ped.b});
+        if (result!=0) return result;
+    }
+    return 0;
+}
 int64_t finish(Entity ped,Entity player,Vector3 at) {
     const auto* api=live ? overkill::gore_table() : nullptr;
     if (!api || !api->bite || api->version!=1) return -1;
     const OverkillHandle subject{ped.a,ped.b}, source{player.a,player.b};
-    const OverkillVec3 point{at.x,at.y,at.z};
-    return api->bite(&subject,&source,&point,0.65f,OVERKILL_BITE_KILL);
+    if (!overkill::drop_limp({ped.a,ped.b},3500))
+        logLine("MagnetoPress: ped ragdoll request declined");
+    // Legs were requested at earlier pressure stages. Add arm cuts now,
+    // while the ped is still alive; Lua delivers the final damage later.
+    constexpr const char* limbs[]={"SKEL_L_Forearm","SKEL_R_Forearm"};
+    int64_t removed=0;
+    unsigned cuts=0;
+    for (const char* bone:limbs) {
+        Vector3 site{};
+        if (!point(ped,bone,site)) continue;
+        const float dx=site.x-at.x,dy=site.y-at.y,dz=site.z-at.z;
+        if (dx*dx+dy*dy+dz*dz>2.2f*2.2f) continue;
+        const OverkillVec3 target{site.x,site.y,site.z};
+        const auto result=api->bite(&subject,&source,&target,0.20f,0);
+        if (result<0) return removed ? removed : result;
+        if (result>0) {
+            removed|=result;
+            if (++cuts==2) break;
+        }
+    }
+    return removed;
 }
 void shutdown() {
     if (live) overkill::stop();

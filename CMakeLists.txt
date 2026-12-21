@@ -52,6 +52,18 @@ if(BUILD_TESTING)
   set_target_properties(PressTest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vhsim$<0:>")
   add_test(NAME PressTest COMMAND PressTest)
+  add_executable(OccupantTest occupant_test.cpp)
+  configure_plugin_target(OccupantTest)
+  add_dependencies(OccupantTest vhsim_vicehook)
+  set_target_properties(OccupantTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vhsim$<0:>")
+  add_test(NAME OccupantTest COMMAND OccupantTest)
+  add_executable(RamCarrierTest ram_carrier_test.cpp)
+  configure_plugin_target(RamCarrierTest)
+  add_dependencies(RamCarrierTest vhsim_vicehook)
+  set_target_properties(RamCarrierTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vhsim$<0:>")
+  add_test(NAME RamCarrierTest COMMAND RamCarrierTest)
   add_executable(PedAdapterTest ped_adapter_test.cpp)
   set_target_properties(PedAdapterTest PROPERTIES CXX_STANDARD 20
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vhsim$<0:>")

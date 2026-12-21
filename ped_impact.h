@@ -9,12 +9,14 @@ struct Request {
 } pending;
 Entity last{};
 unsigned progress=0,bursts=0;
+int64_t cuts=0;
 void on_request(const char*,const char* json,void*) {
     if (!json) return;
     if (!std::strcmp(json,"\"off\"")) {
         pending={};
         last={};
         progress=bursts=0;
+        cuts=0;
         return;
     }
     if (std::strlen(json)!=37 || json[34]!=',' || json[35]<'0' || json[35]>'8' || json[36]!='"') return;
@@ -46,18 +48,33 @@ void tick(ULONGLONG now) {
     if (ped!=last || !job.stage) {
         last=ped;
         progress=bursts=0;
+        cuts=0;
         ped_fx::warmup();
     }
     if (job.stage<=progress) return;
+    const unsigned prior=progress;
     progress=job.stage;
-    constexpr const char* points[]={"SKEL_L_Forearm","SKEL_R_Forearm","SKEL_Spine2","SKEL_L_UpperArm",
-                                    "SKEL_R_UpperArm","SKEL_Spine1","SKEL_Head","SKEL_Spine2"};
+    // Stage events may skip under load. Catch up each leg once before the
+    // finishing stage, and never ask the game to kill during these cuts.
+    for (unsigned threshold : {4u,6u}) {
+        if (prior>=threshold || progress<threshold) continue;
+        const bool left=threshold==4;
+        const auto result=ped_damage::cut_leg(ped,player,left,origin);
+        if (result>0) cuts|=result;
+        char line[128];
+        std::snprintf(line,sizeof(line),"MagnetoPress: %s leg cut at stage %u, result %lld",
+                      left ? "left" : "right",threshold,static_cast<long long>(result));
+        logLine(line);
+    }
+    constexpr const char* points[]={"SKEL_L_Forearm","SKEL_R_Forearm","SKEL_Spine2","SKEL_L_Calf",
+                                    "SKEL_R_UpperArm","SKEL_R_Calf","SKEL_Head","SKEL_Spine2"};
     Vector3 at{};
     const bool located=ped_damage::point(ped,points[progress-1],at) && rail::distance(at,origin)<2.2f;
     if (!located) at=origin;
-    if (ped_fx::burst(at,progress)) ++bursts;
+    bursts+=ped_fx::burst(at,progress);
     if (progress!=8) return;
-    const auto mask=ped_damage::finish(ped,player,at);
+    const auto finish_mask=ped_damage::finish(ped,player,at);
+    const auto mask=finish_mask>0 ? (cuts|finish_mask) : (cuts ? cuts : finish_mask);
     char line[160];
     std::snprintf(line,sizeof(line),
         "MagnetoPress: ped finish, %u blood effects accepted, %s, dismemberment result %lld",

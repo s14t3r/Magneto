@@ -68,13 +68,17 @@ inline bool collision_burst(Vector3 location, unsigned stage, float scale) {
     return rail::distance(point, location) < 2.5f && once(splash_hit, point, scale);
 }
 
-inline bool burst(Vector3 location, unsigned stage) {
+inline unsigned burst(Vector3 location, unsigned stage) {
     if (stage < 1 || stage > 8 || !std::isfinite(location.x) ||
-        !std::isfinite(location.y) || !std::isfinite(location.z)) return false;
+        !std::isfinite(location.y) || !std::isfinite(location.z)) return 0;
     const Effect fx = stages[stage-1];
-    const float scale = 0.85f + 0.10f * static_cast<float>(stage);
-    // Short-circuit on the first successful one-shot. No handles to maintain.
-    return once(fx.detail, location, scale) || once(fx.parent, location, scale) ||
-           once(entry, location, scale) || collision_burst(location, stage, scale);
+    const float scale = 1.10f + 0.14f * static_cast<float>(stage);
+    // Pair the wound effect with a body-attached collision effect. The latter
+    // follows the ragdoll and remains visible when the bone point is inside it.
+    unsigned accepted = (once(fx.detail, location, scale) ||
+                         once(fx.parent, location, scale) ||
+                         once(entry, location, scale)) ? 1u : 0u;
+    if (collision_burst(location, stage, scale)) ++accepted;
+    return accepted;
 }
 } // namespace ped_fx

@@ -33,13 +33,20 @@ constexpr size_t nearby_count=sizeof(nearby)/sizeof(nearby[0]);
 enum class PedGuard { none, not_ped, dead, mission, animal, player, occupant, attached };
 PedGuard rejected=PedGuard::none;
 bool fx_loaded=false, alternate_loaded=false;
-int warmups=0, fx_calls=0, fx_fails=0, finishes=0;
+int warmups=0, fx_calls=0, fx_fails=0, finishes=0, leg_cuts=0;
+bool leg_order[2]{};
 int alternate_warmups=0, attached_calls=0;
 uint64_t fx_selected=0, fx_ids[64]{};
 Vector3 fx_location{}, finish_location{};
 float fx_scale=0;
 int locomotives=0, refuse_engine=0;
 unsigned train_touches=0;
+constexpr uint64_t hauler_key=0xA2D98D0BFF75BABBull;
+struct CarrierScene {
+    bool enabled=false;
+    unsigned spawned=0, touches=0, weighted=0, restored=0, excluded=0, approaches=0;
+    float deformation=0;
+} carriers;
 float body_health=1.0f;
 int door_count=4;
 unsigned windows=0, broken_doors=0, allowed_doors=0, door_queries=0, kick_events=0;
@@ -70,6 +77,7 @@ void push(uint64_t arg) { assert(count < 16); args[count++] = arg; }
 namespace sky {
 constexpr uint64_t plane_model=0xFEDC123489ABCDEFULL, car_model=0xABCD123489ABCDEFULL;
 constexpr uint64_t jet_model=0x719E595BD68E4625ULL;
+constexpr uint64_t heli_model=0xBBCDEF0189ABCDEFULL, boat_model=0x9876543289ABCDEFULL;
 struct Target {
     Entity handle{};
     Vector3 position{};
@@ -136,8 +144,11 @@ bool native() {
         assert(args[0]==1);
         std::memcpy(result,&scene.own,sizeof(Entity));
         return true;
+    case 0xA48BC4EA86630383ull: result[0]=args[0]==boat_model; return true;
+    case 0xB9874E62FB539C94ull: result[0]=args[0]==heli_model; return true;
     case 0x535078529427C5E3ull: // IS_THIS_MODEL_A_PLANE
-        assert(count==1 && (args[0]==plane_model || args[0]==car_model || args[0]==jet_model));
+        assert(count==1 && (args[0]==plane_model || args[0]==car_model || args[0]==jet_model ||
+            args[0]==heli_model || args[0]==boat_model));
         ++scene.classes;
         result[0]=args[0]==plane_model; // Jet requires the explicit model list.
         return true;
@@ -245,7 +256,14 @@ uint64_t* call() {
     case 0xB24B442EEC7E6F09ull:
         result[0]=(group_scene && args[0]==6) || (args[0]==3 && rejected==PedGuard::mission);
         break;
-    case 0xF0BA562555D0522Cull: result[0]=group_scene && args[0]==10; break;
+    case 0xF0BA562555D0522Cull:
+        result[0]=carriers.enabled && args[0]>=14 ? !collision[args[0]] : (group_scene && args[0]==10);
+        break;
+    case 0x4D5F4AE35AED4C0Eull: result[0]=args[0]<16 && alive[args[0]]; break;
+    case 0x67DBA2EBEC606795ull:
+        assert(args[0]==2);
+        std::memcpy(result,&carriers.deformation,sizeof(float));
+        break;
     case 0x900563B76B45FEF7ull:
         assert(args[0]<16);
         std::memcpy(&scales[args[0]],&args[2],sizeof(float));
@@ -258,9 +276,13 @@ uint64_t* call() {
             assert(args[2]==1 && args[4]); // Never disable train-to-train or train-to-car collisions.
             player_exclusions|=1u<<(args[0]-12);
         }
+        if (args[0]==14 || args[0]==15) {
+            assert(carriers.enabled && args[2]==1 && args[4]);
+            carriers.excluded|=1u<<(args[0]-14);
+        }
         break;
     case 0x5ACC207E04945AEFull: { // GET_ENTITY_SPEED
-        assert(args[0]==12 || args[0]==13);
+        assert(args[0]>=12 && args[0]<(carriers.enabled ? 16u : 14u));
         const auto v=velocity[args[0]];
         const float speed=frozen[args[0]] ? 0.0f : std::hypot(v.x,v.y,v.z);
         std::memcpy(result,&speed,sizeof(speed));
@@ -305,13 +327,28 @@ uint64_t* call() {
     case 0xB3C37BDC65DCFB59ull:
         if (args[0]==2 && (args[2]==12 || args[2]==13))
             result[0]=(train_touches>>(args[2]-12))&1u;
+        if (args[0]==2 && (args[2]==14 || args[2]==15)) {
+            assert(carriers.enabled && collision[args[2]] && !visible[args[2]]);
+            result[0]=(carriers.touches>>(args[2]-14))&1u;
+        }
         if ((args[0]==12 && args[2]==13) || (args[0]==13 && args[2]==12))
             result[0]=noses_touch;
         break;
     case 0x6DEF2C9A2589560Cull:
+        if (carriers.enabled && (args[0]==14 || args[0]==15)) {
+            result[0]=hauler_key;
+            break;
+        }
         result[0]=group_scene && args[0]==11 ? 0x9C1EF98E53D915CFull : model_key;
         break;
     case 0x2FAB58182347222Aull:
+        if (args[0]==hauler_key) {
+            assert(carriers.enabled);
+            const Vector3 lo{-1.6f,-4,-1},hi{1.6f,2.8f,3};
+            std::memcpy(reinterpret_cast<void*>(args[1]),&lo,sizeof(lo));
+            std::memcpy(reinterpret_cast<void*>(args[2]),&hi,sizeof(hi));
+            break;
+        }
         assert(args[0] == model_key && args[1] && args[2]);
         std::memcpy(reinterpret_cast<void*>(args[1]), &model_lo, sizeof(Vector3));
         std::memcpy(reinterpret_cast<void*>(args[2]), &model_hi, sizeof(Vector3));
@@ -348,6 +385,15 @@ uint64_t* call() {
     }
     case 0x0121BBE16337CEB2ull: heading[args[0]]=vector_arg().z; break;
     case 0x53E25C7ADC65CCAEull: positions[args[0]]=vector_arg(); break;
+    case 0x60ED09180606D50Bull: {
+        assert(args[0]>=12 && args[0]<(carriers.enabled ? 16u : 14u));
+        float speed{};
+        std::memcpy(&speed,args+2,sizeof(speed));
+        assert(count==4 && !args[3]);
+        if (args[0]>=14) assert(speed>=0 && speed<=134.112f);
+        else assert(speed==134.112f);
+        break;
+    }
     case 0x91692E90E3664484ull:
         assert(args[0]<16);
         ++velocity_writes[args[0]];
@@ -381,16 +427,41 @@ BOOL spawn(uint64_t, Vector3, Object* out) {
     return TRUE;
 }
 BOOL spawn_loco(uint64_t key, Vector3 pos, float yaw, Vehicle* out) {
-    assert(key==0x9C1EF98E53D915CFull);
-    if (++locomotives==refuse_engine) return FALSE;
-    const auto which=(locomotives-1)%2;
-    spawn_points[which]=pos;
-    out->a=static_cast<uint64_t>(12+which);
+    if (key==hauler_key) {
+        assert(carriers.enabled && carriers.spawned<2 && alive[12] && alive[13]);
+        out->a=14u+carriers.spawned++;
+        visible[out->a]=collision[out->a]=true;
+    } else {
+        assert(key==0x9C1EF98E53D915CFull);
+        if (++locomotives==refuse_engine) return FALSE;
+        const auto which=(locomotives-1)%2;
+        spawn_points[which]=pos;
+        out->a=static_cast<uint64_t>(12+which);
+    }
     assert(!alive[out->a]);
     positions[out->a]=pos;
     heading[out->a]=yaw;
     alive[out->a]=true;
     return TRUE;
+}
+BOOL slots(int kind,int* used,int* limit) {
+    assert(kind==VH_WORLD_VEHICLES);
+    *used=0;
+    for (int h=12;h<=15;++h) if (alive[h]) ++*used;
+    *limit=carriers.enabled ? 4 : 2; // Baseline rail cases use the locomotive fallback.
+    return TRUE;
+}
+BOOL weight(Vehicle v,uint32_t field,float value) {
+    assert(carriers.enabled && (v.a==14 || v.a==15) && !v.b && alive[v.a]);
+    assert(field==VH_HANDLING_MASS && value>0);
+    carriers.weighted|=1u<<(v.a-14);
+    return TRUE;
+}
+void restore_weight(Vehicle v) {
+    assert(carriers.enabled && (v.a==14 || v.a==15) && !v.b && alive[v.a] && !collision[v.a]);
+    const unsigned bit=1u<<(v.a-14);
+    assert((carriers.weighted&bit) && !(carriers.restored&bit));
+    carriers.restored|=bit;
 }
 BOOL emit(const char* name, const char* json) {
     if (!std::strcmp(name,"jamie.magneto.railkick")) {
@@ -400,7 +471,13 @@ BOOL emit(const char* name, const char* json) {
     if (!std::strcmp(name,"jamie.magneto.pedresult")) pedresult=json;
     if (!std::strcmp(name,"jamie.magneto.groupstatus")) groupstatus=json;
     if (!std::strcmp(name,"jamie.magneto.groupholds")) groupholds=json;
-    if (!std::strcmp(name,"jamie.magneto.railstatus")) railstatus=json;
+    if (!std::strcmp(name,"jamie.magneto.railstatus")) {
+        railstatus=json;
+        if (railstatus=="\"approach\"") {
+            assert(carriers.enabled && !carriers.approaches);
+            ++carriers.approaches;
+        }
+    }
     if (!std::strcmp(name, "jamie.magneto.impact")) impact = json;
     if (!std::strcmp(name, "jamie.magneto.aimhit")) aimhit = json;
     return TRUE;
@@ -421,8 +498,18 @@ bool point(Entity ped,const char*,Vector3& out) {
     out.z+=0.3f;
     return true;
 }
+int64_t cut_leg(Entity ped,Entity player,bool left,Vector3 centre) {
+    assert(ped.a==3 && !ped.b && player.a==1 && !player.b);
+    assert(std::abs(centre.x-test::positions[3].x)<0.001f &&
+           std::abs(centre.y-test::positions[3].y)<0.001f &&
+           std::abs(centre.z-test::positions[3].z)<0.001f);
+    assert(!test::finishes && test::leg_cuts<2);
+    test::leg_order[test::leg_cuts++]=left;
+    return left ? 1ll<<10 : 1ll<<13;
+}
 int64_t finish(Entity ped,Entity player,Vector3 at) {
     assert(ped.a==3 && !ped.b && player.a==1 && !player.b);
+    assert(test::leg_cuts==2 && test::leg_order[0] && !test::leg_order[1]);
     ++test::finishes;
     test::finish_location=at;
     return 1;
@@ -434,10 +521,16 @@ int64_t finish(Entity ped,Entity player,Vector3 at) {
 #define nativeCall test::call
 #define spawnObject test::spawn
 #define spawnVehicle test::spawn_loco
+#define scriptSpawnCount test::slots
+#define vehicleHandlingSet test::weight
+#define vehicleHandlingReset test::restore_weight
 #define eventEmit test::emit
 #define worldGetAll test::sky::all
 #define GetTickCount64 test::ticks
 #include "press.cpp"
+#undef vehicleHandlingReset
+#undef vehicleHandlingSet
+#undef scriptSpawnCount
 #undef GetTickCount64
 #undef worldGetAll
 
@@ -533,9 +626,29 @@ void check_plane_aim() {
     aim(1,0,true);
     assert(test::aimhit=="\"7389,0000000000000007,1122334455667788\"");
     direct();
-    scene.rotation.x=0.03f;
+    scene.rotation.x=-0.90f;
     aim(1,0);
     assert(test::aimhit.empty());
+    direct().model=test::sky::heli_model;
+    aim(2,0);
+    assert(test::aimhit=="\"7389,8000000000000009,fedcba9876543210,heli\"");
+    auto& boat=direct(240);
+    scene.rotation.x=-0.085f;
+    boat.position=scene.point(240);
+    boat.model=test::sky::boat_model;
+    boat.airborne=false;
+    aim(2,0);
+    assert(test::aimhit=="\"7389,8000000000000009,fedcba9876543210,boat\"");
+    direct(501).model=test::sky::boat_model;
+    aim(2,0);
+    assert(test::aimhit.empty());
+    reset();
+    scene.rotation.x=0;
+    auto& water=scene.add(plane,215,4);
+    water.model=test::sky::boat_model;
+    water.airborne=false;
+    aim(3,1);
+    assert(test::aimhit=="\"7389,8000000000000009,fedcba9876543210,boat\"");
     direct();
     scene.rays[1].entity={}; // Distant obstruction prevents cone fallback.
     aim(2,0);
@@ -643,32 +756,37 @@ void check_ped_impact() {
     ped_fx::warmup();
     assert(test::warmups==1);
     // Simulate an emitter unavailable by name, then an unavailable parent.
-    // Stop at the first successful effect, even when an earlier one failed.
+    // Keep the first successful wound effect and add an attached blood hit.
     const Vector3 at{9,-2,4.3f};
     test::fx_fails=1;
-    assert(ped_fx::burst(at,1));
-    assert(test::fx_calls==2 && test::fx_ids[0]==ped_fx::trail.detail && test::fx_ids[1]==ped_fx::sharp);
+    assert(ped_fx::burst(at,1)==2);
+    assert(test::fx_calls==3 && test::fx_ids[0]==ped_fx::trail.detail &&
+           test::fx_ids[1]==ped_fx::sharp && test::fx_ids[2]==ped_fx::car_hit);
     test::fx_fails=2;
-    assert(ped_fx::burst(at,2));
-    assert(test::fx_calls==5 && test::fx_ids[2]==ped_fx::squirt.detail &&
-           test::fx_ids[3]==ped_fx::bladed && test::fx_ids[4]==ped_fx::entry);
+    assert(ped_fx::burst(at,2)==2);
+    assert(test::fx_calls==7 && test::fx_ids[3]==ped_fx::squirt.detail &&
+           test::fx_ids[4]==ped_fx::bladed && test::fx_ids[5]==ped_fx::entry &&
+           test::fx_ids[6]==ped_fx::car_hit);
     assert(!ped_fx::burst(at,0) && !ped_fx::burst(at,9));
     assert(!ped_fx::burst({0,0,std::numeric_limits<float>::quiet_NaN()},3));
-    assert(test::fx_calls==5 && !test::fx_selected);
+    assert(test::fx_calls==7 && !test::fx_selected);
 
     for (int stage=1;stage<=8;++stage) {
         hold();
         const auto json=std::string("\"0000000000000003,0000000000000000,")+std::to_string(stage)+"\"";
         send(json.c_str());
-        assert(test::fx_calls==5+stage && test::fx_ids[test::fx_calls-1]==ped_fx::stages[stage-1].detail);
-        assert(rail::distance(test::fx_location,at)<0.001f);
-        assert(std::abs(test::fx_scale-(0.85f+0.10f*static_cast<float>(stage)))<0.001f);
+        assert(test::fx_calls==7+2*stage &&
+               test::fx_ids[test::fx_calls-2]==ped_fx::stages[stage-1].detail &&
+               test::fx_ids[test::fx_calls-1]==ped_fx::car_hit);
+        assert(rail::distance(test::fx_location,{0,0,0.3f})<0.001f);
+        assert(std::abs(test::fx_scale-(1.10f+0.14f*static_cast<float>(stage)))<0.001f);
+        assert(test::leg_cuts==(stage<4 ? 0 : stage<6 ? 1 : 2));
         assert(test::finishes==(stage==8 ? 1 : 0));
     }
     assert(rail::distance(test::finish_location,at)<0.001f && test::pedresult=="\"accepted\"");
     test::simulated_ms+=16;
     send(final_stage);
-    assert(test::finishes==1 && test::fx_calls==13);
+    assert(test::finishes==1 && test::fx_calls==23 && test::attached_calls==10);
 
     // The first three coordinate starts failed in the field. Verify the
     // alternate native uses the held NPC and a body-local offset.
@@ -677,9 +795,9 @@ void check_ped_impact() {
     test::fx_fails=3;
     assert(ped_fx::burst(at,4));
     assert(test::fx_calls==before+4 && test::fx_ids[before+3]==ped_fx::car_hit);
-    assert(test::attached_calls==1 && !test::alternate_warmups && !test::fx_selected);
+    assert(test::attached_calls==11 && !test::alternate_warmups && !test::fx_selected);
     assert(rail::distance(test::fx_location,{0,0,0.3f})<0.001f);
-    assert(std::abs(test::fx_scale-1.25f)<0.001f);
+    assert(std::abs(test::fx_scale-1.66f)<0.001f);
 
     // A missing alternate dictionary is requested without blocking. The
     // last splash is at the skin surface even if the bone lookup failed.
@@ -688,7 +806,7 @@ void check_ped_impact() {
     test::fx_fails=4;
     assert(ped_fx::burst(centre,3));
     assert(test::fx_calls==before+5 && test::fx_ids[before+4]==ped_fx::splash_hit);
-    assert(test::attached_calls==2 && test::alternate_warmups==1 && !test::fx_selected);
+    assert(test::attached_calls==12 && test::alternate_warmups==1 && !test::fx_selected);
     assert(rail::distance(test::fx_location,test::offset(3,surface))<0.001f);
 
     test::alternate_loaded=true;
@@ -696,7 +814,7 @@ void check_ped_impact() {
     test::fx_fails=4;
     assert(ped_fx::burst(centre,3));
     assert(test::fx_calls==before+5 && test::fx_ids[before+4]==ped_fx::ped_hit);
-    assert(test::attached_calls==4 && test::alternate_warmups==1 && !test::fx_selected);
+    assert(test::attached_calls==14 && test::alternate_warmups==1 && !test::fx_selected);
     assert(rail::distance(test::fx_location,surface)<0.001f);
 
     // All six calls rejected. No false success, extra starts or stale asset.
@@ -705,14 +823,14 @@ void check_ped_impact() {
     assert(!ped_fx::burst(at,8));
     assert(test::fx_calls==before+6 && !test::fx_fails && !test::fx_selected);
     assert(test::fx_ids[before+3]==ped_fx::car_hit && test::fx_ids[before+4]==ped_fx::ped_hit);
-    assert(test::fx_ids[before+5]==ped_fx::splash_hit && test::attached_calls==6);
+    assert(test::fx_ids[before+5]==ped_fx::splash_hit && test::attached_calls==16);
     assert(test::finishes==1 && test::alternate_warmups==1);
 
     test::simulated_ms+=551;
     before=test::fx_calls;
     test::fx_fails=3;
     assert(!ped_fx::burst(at,1));
-    assert(test::fx_calls==before+3 && test::attached_calls==6 && !test::fx_selected);
+    assert(test::fx_calls==before+3 && test::attached_calls==16 && !test::fx_selected);
     send("\"off\"");
     rail::run={};
     test::simulated_ms=0;
@@ -959,8 +1077,8 @@ int main() {
     const auto end_at=impact_at+rail::squeeze_ms;
     constexpr auto closing=rail::close_begin_ms, closed=rail::closed_ms;
     constexpr auto first_retry=rail::first_retry_ms, interval=rail::retry_interval_ms;
-    static_assert(closing==1520 && closed==2200 && rail::squeeze_ms==closed+500);
-    static_assert(rail::free_ms==160 && first_retry==220 && interval==225);
+    static_assert(closing==1680 && closed==2360 && rail::squeeze_ms==closed+500);
+    static_assert(rail::free_ms==160 && first_retry==220 && interval==250);
     auto tick_at=[](ULONGLONG elapsed) {
         assert(rail::run.target.valid());
         rail::run.beat=rail::run.started+elapsed;
@@ -989,8 +1107,8 @@ int main() {
             assert(std::abs(rail::distance(front,panel)-clearance)<0.001f);
             const auto v=test::velocity[h];
             const auto f=test::forward(h);
-            assert(std::abs(rail::distance(v,{})-67.056f)<0.001f);
-            assert(v.x*f.x+v.y*f.y>67.055f);
+            assert(std::abs(rail::distance(v,{})-134.112f)<0.001f);
+            assert(v.x*f.x+v.y*f.y>134.111f);
             assert((panel.x-front.x)*v.x+(panel.y-front.y)*v.y>0);
         }
     };
@@ -1007,8 +1125,8 @@ int main() {
             assert(std::abs(gap-(moving ? 1.0f : 0.045f))<0.001f);
             const auto f=test::forward(h), v=test::velocity[h];
             assert((panel.x-front.x)*f.x+(panel.y-front.y)*f.y>gap-0.001f);
-            assert(std::abs(rail::distance(v,{})-(moving ? 67.056f : 0.0f))<0.001f);
-            if (moving) assert(v.x*f.x+v.y*f.y>67.055f);
+            assert(std::abs(rail::distance(v,{})-(moving ? 134.112f : 0.0f))<0.001f);
+            if (moving) assert(v.x*f.x+v.y*f.y>134.111f);
         }
     };
     auto check_kick=[](unsigned pass,unsigned expected) {
@@ -1059,7 +1177,7 @@ int main() {
     assert(test::locomotives==2 && test::railstatus=="\"incoming\"");
     assert(test::spawn_points[0].y<0 && test::spawn_points[1].y>0);
     assert(test::collision[12] && test::collision[13]);
-    assert(std::abs(rail::impact_speed-67.056f)<0.001f);
+    assert(std::abs(rail::impact_speed-134.112f)<0.001f);
     assert(std::abs(std::abs(rail::yaw(0)-rail::yaw(1))-3.14159f)<0.0001f);
     test::train_touches=3;
     tick_at(240);
@@ -1067,7 +1185,7 @@ int main() {
     assert(std::abs(rail::run.panel[0]-2.15f)<0.001f && std::abs(rail::run.panel[1]-2.15f)<0.001f);
     tick_at(impact_at-300);
     assert(!test::collision[12] && !test::collision[13] && test::visible[12] && test::visible[13]);
-    assert(rail::distance(test::positions[12],rail::position(0,20.1168f))<0.001f);
+    assert(rail::distance(test::positions[12],rail::position(0,40.2336f))<0.001f);
     assert(test::railstatus=="\"incoming\"" && rail::run.contacts==0);
     tick_at(impact_at);
     assert(test::railstatus=="\"strike\"" && rail::run.contacts==0);
@@ -1175,9 +1293,9 @@ int main() {
         tick_at(when);
         check_alternate(pass);
         no_kicks();
-        tick_at(when+89);
+        tick_at(when+154);
         check_alternate(pass);
-        tick_at(when+90);
+        tick_at(when+155);
         assert(!test::frozen[12] && !test::frozen[13]);
         assert(std::abs(rail::distance(test::velocity[13],{})-8.0f)<0.001f);
     }
@@ -1197,7 +1315,7 @@ int main() {
     test::noses_touch=false;
     cleaned();
 
-    // At 21 FPS each locomotive moves over three metres per frame. Advance
+    // At 21 FPS each locomotive moves over six metres per frame. Advance
     // the actual transforms from the commanded velocities during the free
     // run and simulate both front colliders being stopped by the target.
     rail::run={};
@@ -1210,7 +1328,7 @@ int main() {
     }
     tick_at(frame_ms(frame));
     assert(rail::run.rolling && !rail::run.strike);
-    check_ram(0.067056f*static_cast<float>(impact_at-frame_ms(frame)));
+    check_ram(0.134112f*static_cast<float>(impact_at-frame_ms(frame)));
     assert(test::high_speed[12] && test::high_speed[13]);
     for (++frame;frame_ms(frame-1)<impact_at;++frame) {
         const float dt=0.001f*static_cast<float>(frame_ms(frame)-frame_ms(frame-1));
@@ -1221,14 +1339,14 @@ int main() {
             const float room=rail::distance(front,panel)-0.02f;
             const auto v=test::velocity[h];
             const float speed=rail::distance(v,{});
-            assert(room>0 && std::abs(speed-67.056f)<0.001f);
+            assert(room>0 && std::abs(speed-134.112f)<0.001f);
             if (speed*dt>=room) test::train_touches|=1u<<i;
             const float travel_time=std::min(dt,room/speed);
             test::positions[h].x+=v.x*travel_time;
             test::positions[h].y+=v.y*travel_time;
         }
         tick_at(frame_ms(frame));
-        for (const float peak:rail::run.peak) assert(std::abs(peak-67.056f)<0.001f);
+        for (const float peak:rail::run.peak) assert(std::abs(peak-134.112f)<0.001f);
     }
     const auto first_hit=frame_ms(frame-1);
     assert(rail::run.strike==rail::run.started+first_hit && rail::run.contacts==3);
@@ -1263,7 +1381,7 @@ int main() {
     assert(test::railstatus=="\"hit\"");
     cleaned();
 
-    // Two earlier contacts must not trigger a kick if the brace has since
+    // A previously confirmed brace is aligned again if it has since
     // drifted from the panel or turned sideways before repositioning.
     rail::run={};
     call_pair();
@@ -1279,8 +1397,7 @@ int main() {
     test::positions[13]=rail::position(1,0.61f);
     tick_at(second);
     check_alternate(2);
-    assert(!(rail::run.braced&2u));
-    no_kicks();
+    check_kick(2,1);
     tick_at(second+interval-1);
     const auto aligned=test::offset(12,{0,rail::run.nose[0],rail::run.vertical});
     test::heading[12]+=1.57079633f;
@@ -1290,12 +1407,11 @@ int main() {
                          aligned.z-rail::run.vertical};
     tick_at(second+interval);
     check_alternate(3);
-    assert(!(rail::run.braced&1u));
-    no_kicks();
+    check_kick(3,2);
     rail::tick(rail::run.beat+551);
     assert(test::railstatus=="\"cancelled\"");
     no_breakage();
-    no_kicks();
+    assert(test::kick_events==2);
     cleaned();
 
     // A rotated, asymmetric body has an off-origin centre and exposes its
@@ -1407,7 +1523,107 @@ int main() {
     test::noses_touch=false;
     rail::shutdown();
     cleaned();
-    std::puts("Train staging, 21 FPS approach, 150 mph alignment, retries, kicks, parts, centre clamp and cleanup passed");
+    std::puts("Train staging, 21 FPS approach, 300 mph alignment, retries, kicks, parts, centre clamp and cleanup passed");
+
+    // Delay simulated physics relative to wall time. A missed or weak pass
+    // gets one alignment correction; only the game can confirm a contact.
+    enum class Approach { solid,weak,recovered,miss };
+    for (const auto scenario : {Approach::solid,Approach::weak,Approach::recovered,Approach::miss}) {
+        const bool late_hit=scenario==Approach::solid || scenario==Approach::weak;
+        test::carriers={};
+        test::carriers.enabled=true;
+        test::train_touches=0;
+        const int before=test::deleted;
+        rail::run={};
+        call_pair();
+        assert(test::carriers.spawned==2 && ram_carrier::ready() && !ram_carrier::active());
+        for (int h : {14,15}) assert(test::frozen[h] && !test::visible[h] && !test::collision[h]);
+        tick_at(240);
+        tick_at(impact_at-rail::free_ms);
+        assert(rail::run.carriers && ram_carrier::active() && test::carriers.weighted==3);
+        assert(test::carriers.excluded==3 && !rail::run.strike);
+        assert(test::carriers.approaches==1 && rail::run.pass.number==1);
+        auto advance=[&](ULONGLONG elapsed,float dt) {
+            for (int i=0;i<2;++i) {
+                const int h=14+i;
+                assert(!test::collision[12+i] && test::visible[12+i]);
+                assert(test::collision[h] && !test::visible[h] && !test::frozen[h]);
+                const auto v=test::velocity[h], f=test::forward(h);
+                if (rail::run.pass.number==1) assert(v.x*f.x+v.y*f.y>134.111f);
+                else assert(v.x*f.x+v.y*f.y>0 && rail::distance(v,{})<=134.113f);
+                auto& p=test::positions[h];
+                p.x+=v.x*dt;
+                p.y+=v.y*dt;
+                const auto front=test::offset(h,{0,2.8f,0.2f});
+                if (rail::nose_depth(i,front)<=rail::run.panel[i]+0.001f)
+                    test::carriers.touches|=1u<<i;
+            }
+            tick_at(elapsed);
+            if (ram_carrier::active()) {
+                for (int i=0;i<2;++i) {
+                    const auto visual=test::offset(12+i,{0,rail::run.nose[i],rail::run.vertical});
+                    assert(rail::distance(visual,ram_carrier::nose(i))<0.001f);
+                }
+            }
+        };
+        for (ULONGLONG n=1;n<=4;++n)
+            advance(impact_at-rail::free_ms+40*n,late_hit ? 0.035f : 0.01f);
+        assert(!rail::run.strike && !rail::run.ram_contacts && ram_carrier::active());
+        assert(test::railstatus=="\"approach\"");
+        if (late_hit) {
+            test::carriers.deformation=scenario==Approach::solid ? 0.20f : 0.01f;
+            advance(impact_at+48,0.020f);
+        }
+        else {
+            advance(impact_at+52,0.01f);
+            assert(!rail::run.strike && ram_carrier::active());
+            advance(impact_at+100,0.001f);
+        }
+        auto strike_at_ms=impact_at+(late_hit ? 48u : 100u);
+        if (scenario!=Approach::solid) {
+            assert(rail::run.pass.number==2 && !rail::run.pass.contacts && !rail::run.strike);
+            assert(rail::run.ram_contacts==(late_hit ? 3u : 0u));
+            assert(test::carriers.approaches==1 && test::carriers.spawned==2);
+            assert(!test::carriers.restored && test::deleted==before && ram_carrier::active());
+            test::carriers.touches=0; // Stale first-pass contact is not a new hit.
+            for (int i=0;i<2;++i) {
+                assert(rail::run.measured_speed[i]==0);
+                const auto gap=rail::nose_depth(i,ram_carrier::nose(i))-rail::run.panel[i];
+                assert(std::abs(gap-(134.112f*0.048f-0.12f))<0.001f);
+                assert(std::abs(rail::distance(test::velocity[14+i],{})-134.112f)<0.001f);
+            }
+            if (scenario==Approach::miss) {
+                advance(strike_at_ms+rail::carrier_retry_ms-1,0.005f);
+                assert(!rail::run.strike && ram_carrier::active());
+                assert(rail::distance(test::velocity[14],{})<134.11f);
+                strike_at_ms+=rail::carrier_retry_ms;
+                advance(strike_at_ms,0.001f);
+                assert(!rail::run.pass.contacts);
+            } else {
+                strike_at_ms+=48;
+                advance(strike_at_ms,0.048f); // One real simulation step at ~21 FPS.
+                assert(rail::run.pass.contacts==3);
+                assert(std::abs(rail::run.pass.gap[0]+0.12f)<0.001f && rail::run.pass.offset[0]<0.001f);
+            }
+        } else assert(rail::run.pass.number==1);
+        assert(rail::run.strike==rail::run.started+strike_at_ms && test::railstatus=="\"strike\"");
+        const bool hit=scenario!=Approach::miss;
+        assert(rail::run.ram_contacts==(hit ? 3u : 0u) && !rail::run.contacts);
+        for (int i=0;i<2;++i) {
+            assert(std::abs(rail::run.launch_peak[i]-134.112f)<0.001f);
+            assert(rail::run.measured_speed[i]>0);
+            assert(!test::alive[14+i] && !test::collision[14+i]);
+        }
+        assert(!ram_carrier::ready() && test::carriers.restored==3 && test::deleted==before+2);
+        check_ram(0.18f);
+        tick_at(strike_at_ms+rail::squeeze_ms);
+        assert(test::railstatus==(hit ? "\"hit\"" : "\"miss\""));
+        assert(test::deleted==before+4);
+        cleaned();
+    }
+    test::carriers={};
+    rail::shutdown();
+    std::puts("Hidden carrier timing, visual alignment, two-sided contact and timeout cleanup passed");
     check_group();
     check_ped_impact();
 }

@@ -32,6 +32,7 @@ local pending_nonce, pending_ray, pending_plane
 local last_aim_request, last_held = -10000, -10000
 local RAY_MAX_AGE = 350
 local PLANE_REACH, PLANE_HOLD = 2500, 50
+local craft_labels={plane="Plane", heli="Helicopter", boat="Boat"}
 local function clear_ray()
   pending_nonce, pending_ray, pending_plane = nil, nil, nil
 end
@@ -44,6 +45,7 @@ local last_impulse = -10000
 local THROW_SPEED = 134.112 -- 300 mph in metres per second
 local down_latched, throw_latched, wait_for_aim_release = false, false, false
 local train, last_train_ready, next_train = nil, -10000, 0
+local buffered_train_until
 vh.on("jamie.magneto.groupstatus", function(_, status)
   if status=="ready" then group_ready=vh.ticks() return end
   local count=tonumber(status)
@@ -86,24 +88,31 @@ end)
 
 local rail_labels = {
   queued = "Lifting for train collision", loading = "Loading trains",
-  incoming = "Trains incoming", strike = "Trains closing",
+  incoming = "Trains incoming", approach = "Trains incoming", strike = "Trains closing",
   closed = "Train contacts 2/2   Noses touched",
   partial = "Train contacts 1/2", hit = "Train contacts 2/2", miss = "Train contacts 0/2",
   failed = "Trains unavailable", cancelled = "Trains cancelled", busy = "Trains busy"
 }
+local KICK_SETTLE_MS, KICK_TRAVEL, TRAIN_TETHER = 80, 1.55, 1.70
+local APPROACH_MS = 450 -- 160 ms run, 100 ms grace, 140 ms retry and one frame
 vh.on("jamie.magneto.railstatus", function(_, status)
   if status == "ready" then last_train_ready = vh.ticks() return end
   if not train or not train.sent or train.finished or not rail_labels[status] then return end
-  if status == "strike" then
-    -- One bounded handoff to the collision solver. Repeated notices from
-    -- the same train pair must not extend the free-flight interval.
-    if not train.free_until then
-      train.free_until = vh.ticks() + 80
-      train.resting, train.next_trim = false, train.free_until
-      train.refresh_scale = true
-      train.status = status
-    end
+  -- Ignore repeated or out-of-order notices. The first strike replaces
+  -- the run-up window with its own shorter collision-settling interval.
+  if status == "approach" or status == "strike" then
+    if train.status == "strike" or train.status == status then return end
+    train.status = status
+    train.free_until = vh.ticks() + (status == "approach" and APPROACH_MS or KICK_SETTLE_MS)
+    train.resting, train.next_trim = false, train.free_until
+    if status == "strike" then train.refresh_scale = true end
     return
+  end
+  if train.free_until and (status == "loading" or status == "incoming") then return end
+  -- Start the animation budget after streaming, once per pair.
+  if status == "incoming" and train.status == "loading" then
+    train.deadline = vh.ticks() + 6000
+    last_train_ready = vh.ticks()
   end
   train.status = status
   if status ~= "loading" and status ~= "incoming" then
@@ -128,6 +137,7 @@ vh.on("jamie.magneto.railkick", function(_, packet)
   local length = math.sqrt(x*x + y*y)
   if not (length >= 0.99 and length <= 1.01) then return end
   train.kick_seq = seq
+  train.received = train.received + 1
   train.kick = {x=x/length, y=y/length, received=vh.ticks()}
 end)
 
@@ -199,17 +209,33 @@ local function release_pressure()
   pressure, last_deform = 0.0, nil
 end
 
+local function kick_travel(run, pos)
+  local start = run.catch
+  local distance = math.sqrt((pos.x-start.x)^2+(pos.y-start.y)^2+(pos.z-start.z)^2)
+  run.peak = math.max(run.peak, distance)
+  return distance
+end
+
 local function stop_train(cancel)
   local previous = train
   train = nil
   if previous and previous.sent then
     if cancel then vh.emit("jamie.magneto.train", "off") end
     if valid_car(target) then
+      if previous.catch then
+        local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
+        if pos then kick_travel(previous, pos) end
+      end
       native("ENTITY::SET_ENTITY_HAS_GRAVITY", target, true)
       if previous.collision_disabled then
         native("ENTITY::SET_ENTITY_COLLISION", target, false, true, false)
       end
     end
+    -- Count unique, well-formed requests for this car. Superseded, stale,
+    -- off-centre and cancelled requests never reached the velocity writer.
+    vh.log(string.format("Magneto train kicks %d accepted, %d dropped, peak travel %.2f m (%s)",
+      previous.accepted, previous.received-previous.accepted, previous.peak,
+      cancel and "cancelled" or previous.status))
   end
   release_pressure()
 end
@@ -292,7 +318,7 @@ local function seek_velocity(a,p,dt,limit)
 end
 
 -- Ped mode owns only the current hold and this mod's temporary pose.
-local held_ped
+local held_ped, exiting_ped
 vh.on("jamie.magneto.pedresult", function(_,result)
   if held_ped and result=="protected" then
     held_ped.protected=true
@@ -306,7 +332,7 @@ vh.on("jamie.magneto.pedresult", function(_,result)
 end)
 local function release_ped()
   local h = held_ped
-  held_ped = nil
+  held_ped, exiting_ped = nil, nil
   if not h then return end
   vh.emit("jamie.magneto.pedfx","off")
   if h.posed and native("ENTITY::DOES_ENTITY_EXIST", h.ped) then
@@ -315,27 +341,75 @@ local function release_ped()
   -- Gravity stays enabled. Stopping the velocity updates releases the ped.
 end
 
-local function ped_position(ped, player, origin, acquiring)
+local function ped_position(ped, player, origin, reach, exiting_car)
   if not ped or ped == player or not native("ENTITY::DOES_ENTITY_EXIST", ped)
       or not native("ENTITY::IS_ENTITY_A_PED", ped)
       or native("PED::IS_PED_A_PLAYER", ped) ~= false
       or native("ENTITY::IS_ENTITY_A_MISSION_ENTITY", ped) ~= false
       or native("ENTITY::IS_ENTITY_DEAD", ped) ~= false
-      or native("PED::IS_PED_DEAD_OR_DYING", ped, true)
+      or native("PED::IS_PED_DEAD_OR_DYING", ped, true) ~= false
       or not native("PED::IS_PED_HUMAN", ped)
-      or native("PED::IS_PED_IN_ANY_VEHICLE", ped, true, true, true) ~= false
-      or native("PED::IS_PED_GETTING_INTO_A_VEHICLE", ped)
-      or native("ENTITY::IS_ENTITY_ATTACHED", ped)
-      or (acquiring and not native("PED::IS_PED_ON_FOOT", ped)) then return end
+      or native("PED::IS_PED_GETTING_INTO_A_VEHICLE", ped) ~= false then return end
   local p = native("ENTITY::GET_ENTITY_COORDS", ped, true)
-  local reach = acquiring and 65 or 75
-  if p and (p.x-origin.x)^2 + (p.y-origin.y)^2 + (p.z-origin.z)^2 <= reach^2 then
-    return p
+  if not p or not ((p.x-origin.x)^2 + (p.y-origin.y)^2 + (p.z-origin.z)^2 <= reach^2) then return end
+  local seated = native("PED::IS_PED_IN_ANY_VEHICLE", ped, true, true, true)
+  if native("ENTITY::IS_ENTITY_ATTACHED", ped) ~= false then
+    -- A seat attachment is safe for exit only. Wait for it to clear even
+    -- if the in-vehicle flag is cleared a frame before the attachment.
+    local car = exiting_car or (seated and native("PED::GET_VEHICLE_PED_IS_USING", ped, false))
+    if not valid_car(car) or not native("ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY", ped, car) then return end
+    return p, true
   end
+  return p, seated
+end
+
+local function exit_vehicle_allowed(car, player)
+  return valid_car(car) and car ~= native("PED::GET_VEHICLE_PED_IS_USING", player, false)
+    and native("ENTITY::IS_ENTITY_A_MISSION_ENTITY", car) == false
+    and native("ENTITY::IS_ENTITY_ATTACHED", car) == false
+end
+
+local function ped_candidate(ped, player, origin)
+  local p, seated = ped_position(ped, player, origin, 65)
+  if not p then return end
+  if seated == false and native("PED::IS_PED_ON_FOOT", ped) then return p end
+  if seated and native("ENTITY::IS_ENTITY_VISIBLE", ped) then
+    if ped==native("PLAYER::VI_GET_SECONDARY_PLAYER_PED") then return end
+    local car = native("PED::GET_VEHICLE_PED_IS_USING", ped, false)
+    if exit_vehicle_allowed(car, player) then return p, car end
+  end
+end
+
+local function cancel_exit(reason)
+  exiting_ped = nil
+  wait_for_aim_release = true
+  vh.log("Magneto: occupant pull cancelled ("..reason..")")
+  vh.notify("Magneto  Occupant unavailable   Release L2 to retry")
+  return false
+end
+
+local function exit_hud()
+  vh.draw.text("MAGNETO  Pulling occupant out   Hold L2", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
+  return true
+end
+
+local function start_exit(ped, car, key, now)
+  -- One request for the selected NPC. A successful void call returns nil,
+  -- so fall back only if the game lacks the warp handler or rejects the call.
+  local ok = pcall(vh.native, "PED::_WARP_PED_OUT_OF_VEHICLE", ped)
+  if not ok then
+    ok = pcall(vh.native, "TASK::TASK_LEAVE_ANY_VEHICLE", ped, 0, 0)
+    if not ok then return cancel_exit("exit native unavailable") end
+  end
+  exiting_ped = {ped=ped, car=car, key=key, deadline=now+2500}
+  clear_ray()
+  vh.log("Magneto: requested occupant exit")
+  return exit_hud()
 end
 
 local function update_ped(player_index, player, now, dt, pressing, ray_candidate)
   local origin = native("ENTITY::GET_ENTITY_COORDS", player, true)
+  if not origin and exiting_ped then return cancel_exit("player missing") end
   if not origin then release_ped() return false end
   local h, p = held_ped, nil
   if h then
@@ -345,26 +419,53 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
       vh.notify("Magneto: protected character")
       return false
     end
-    p = ped_position(h.ped, player, origin, false)
-    if not p then
+    local seated
+    p, seated = ped_position(h.ped, player, origin, 75)
+    if not p or seated ~= false then
       release_ped()
       wait_for_aim_release = true
       return false
     end
   else
-    local ped, source = nil, aim_result
-    if native("PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT", player_index, aim_result)
-        or native("PLAYER::GET_PLAYER_TARGET_ENTITY", player_index, aim_result) then
-      ped = aim_result:entity(0)
-      p = ped_position(ped, player, origin, true)
+    local ped, key
+    if exiting_ped then
+      -- Ignore aim changes until this exact passenger has cleared the seat.
+      -- Never write velocity, pose or effects to a ped inside a vehicle.
+      local e, seated = exiting_ped
+      if now >= e.deadline then return cancel_exit("timeout") end
+      ped, key = e.ped, e.key
+      p, seated = ped_position(ped, player, origin, 65, e.car)
+      if not p or not exit_vehicle_allowed(e.car, player) then return cancel_exit("target lost") end
+      local current = native("PED::GET_VEHICLE_PED_IS_USING", ped, false)
+      if current and current ~= e.car then return cancel_exit("vehicle changed") end
+      if seated ~= false then return exit_hud() end
+      -- A helicopter passenger can be falling, and a boat passenger can
+      -- already be swimming. Neither reports on foot during the handoff.
+      if not native("PED::IS_PED_ON_FOOT",ped) and
+          (current or not (native("ENTITY::IS_ENTITY_IN_AIR",ped) or
+                           native("PED::IS_PED_FALLING",ped) or
+                           native("PED::IS_PED_SWIMMING",ped) or
+                           native("ENTITY::IS_ENTITY_IN_WATER",ped))) then return exit_hud() end
+      exiting_ped = nil
+    else
+      local source, car = aim_result
+      if native("PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT", player_index, aim_result)
+          or native("PLAYER::GET_PLAYER_TARGET_ENTITY", player_index, aim_result) then
+        ped = aim_result:entity(0)
+        p, car = ped_candidate(ped, player, origin)
+      end
+      -- When the reticle hits bodywork, the bridge returns the nearest
+      -- eligible occupant's handle. Never pass a vehicle key to ped effects.
+      if not p then
+        ped, source = ray_candidate, ray_result
+        p, car = ped_candidate(ped, player, origin)
+      end
+      if not p then return false end
+      key = string.format("%016x,%016x", source:i64(0), source:i64(8))
+      if car then return start_exit(ped, car, key, now) end
     end
-    if not p then
-      ped, source = ray_candidate, ray_result
-      p = ped_position(ped, player, origin, true)
-    end
-    if not p then return false end
     h = {ped=ped, x=p.x, y=p.y, z=p.z+HEIGHTS[height_choice], start=p.z,
-         key=string.format("%016x,%016x", source:i64(0), source:i64(8)), beat=now-100,
+         key=key, beat=now-100,
          pressure=0, stage=0, next_pose=0}
     held_ped = h
     vh.emit("jamie.magneto.pedfx",h.key..",0")
@@ -380,8 +481,8 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
   if h.finish then
     if now >= h.finish then
       local hp = native("ENTITY::GET_ENTITY_HEALTH", h.ped) or 100
-      if hp>0 and h.result~="accepted" then
-        vh.log("Magneto: ped finish fallback, bridge status "..(h.result or "no response"))
+      if hp>0 then
+        vh.log("Magneto: final ped damage after limb phase, bridge status "..(h.result or "no response"))
         native("PED::APPLY_DAMAGE_TO_PED", h.ped, math.max(1, hp + 50), 0, player, true, 0x29E48687)
       end
       release_ped()
@@ -414,7 +515,7 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
     vh.bone_rotation(h.ped, "SKEL_R_FOREARM", 0, 0, -43*q)
   end
   if q >= 1 then
-    h.finish = now + 420
+    h.finish = now + 700
     vh.emit("jamie.magneto.pedfx",h.key..",8")
   elseif math.floor(q * 8) > h.stage then
     h.stage = math.floor(q * 8)
@@ -431,8 +532,9 @@ local function update_ped(player_index, player, now, dt, pressing, ray_candidate
 end
 
 local function release_car(skip_brake, reason)
+  buffered_train_until = nil
   if anchor and anchor.plane then
-    vh.log(string.format("Magneto plane released (%s) after %d ms at %.0f m",
+    vh.log(string.format("Magneto craft released (%s) after %d ms at %.0f m",
       reason or "mode or menu", vh.ticks()-anchor.started, anchor.distance or -1))
   end
   release_ped()
@@ -465,7 +567,7 @@ local function set_ped_mode(on)
   release_car()
   if on then group_mode=false end
   ped_mode, page_dirty = on, true
-  vh.notify(on and "Ped mode   L2 lift   R1 crush" or "Vehicle mode   L2 lift   R1 crush   Down trains")
+  vh.notify(on and "Ped mode   L2 lift or pull out an occupant   R1 crush" or "Vehicle mode   L2 lift   R1 crush   Down trains")
 end
 
 local function set_group_mode(on)
@@ -580,13 +682,17 @@ local function vehicle_candidate(car, ped, marked_plane)
   local c = native("ENTITY::GET_ENTITY_COORDS", car, true)
   if not p or not c then return end
   local dx, dy, dz = c.x - p.x, c.y - p.y, c.z - p.z
-  -- Only the native bridge's line-of-sight plane hit grants extended range.
-  local reach = marked_plane and PLANE_REACH or 65
+  -- Only a tagged native line-of-sight hit grants extended range.
+  local reach = marked_plane=="boat" and 500 or (marked_plane and PLANE_REACH or 65)
   if not (dx*dx+dy*dy+dz*dz <= reach*reach) then return end
   if marked_plane or near_plane(car) then
     if not eligible_plane(car) then return end
     local point = plane_anchor(p)
-    if point then return car,c,point end
+    if point then
+      point.label=craft_labels[marked_plane] or "Plane"
+      point.reach=marked_plane=="boat" and 500 or PLANE_REACH
+      return car,c,point
+    end
     if marked_plane then return end
   end
   return car, c
@@ -606,9 +712,13 @@ vh.on("jamie.magneto.aimhit", function(_, packet)
       not pending_nonce or type(packet) ~= "string" or #packet > 65 then return end
   local age = vh.ticks()-last_aim_request
   if age < 0 or age > RAY_MAX_AGE then return end
-  local plane = packet:sub(-6) == ",plane"
-  if plane and ped_mode then return end
-  if plane then packet=packet:sub(1,-7) end
+  local prefix,plane = packet:match("^(.+),([a-z]+)$")
+  if plane and craft_labels[plane] then
+    if ped_mode then return end
+    packet=prefix
+  else
+    plane=nil
+  end
   local nonce, a, b = packet:match("^(%d+),([%x]+),([%x]+)$")
   if nonce ~= pending_nonce or not a or #a ~= 16 or #b ~= 16 then return end
   local first, second = tonumber(a, 16), tonumber(b, 16)
@@ -645,8 +755,8 @@ local function acquire_car(car, pos, source, point)
     anchor.started = last_held
     native("PHYSICS::ACTIVATE_PHYSICS", car)
     anchor.physics = native("ENTITY::DOES_ENTITY_HAVE_PHYSICS", car)
-    vh.log("Magneto plane locked "..car_key.." physics="..tostring(anchor.physics))
-    vh.notify("Magneto  Plane locked   Hold L2 to pull")
+    vh.log("Magneto "..anchor.label.." locked "..car_key.." physics="..tostring(anchor.physics))
+    vh.notify("Magneto  "..anchor.label.." locked   Hold L2 to pull")
   else
     vh.notify("Magneto  R1 crush   D-pad Down trains   R2 throw")
   end
@@ -668,7 +778,7 @@ local function pull_plane(a, pos, now, dt, drift)
     end
     if a.physics == false or (a.slow or 0) >= 0.09 then
       a.guided = true
-      vh.log(string.format("Magneto plane switching to position control at %.0f m",a.distance))
+      vh.log(string.format("Magneto craft switching to position control at %.0f m",a.distance))
     end
   end
   if a.guided then
@@ -688,7 +798,7 @@ local function pull_plane(a, pos, now, dt, drift)
     if not a.sample or drift < a.sample-0.25 then
       a.sample,a.progress = drift,now
     elseif now-a.progress>1800 and (a.distance>120 or not a.moving) then
-      vh.notify("Magneto  Plane resisted movement. Release L2 to retry.")
+      vh.notify("Magneto  "..a.label.." resisted movement. Release L2 to retry.")
       release_car(true,"position rejected")
       wait_for_aim_release = true
       return
@@ -699,10 +809,10 @@ local function pull_plane(a, pos, now, dt, drift)
   end
   native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY",target,{x=0,y=0,z=0})
   if not a.next_log or now>=a.next_log then
-    vh.log(string.format("Magneto plane pulling %.0f m (%s)",a.distance,a.guided and "position" or "velocity"))
+    vh.log(string.format("Magneto craft pulling %.0f m (%s)",a.distance,a.guided and "position" or "velocity"))
     a.next_log=now+1000
   end
-  vh.draw.text(string.format("MAGNETO  Pulling plane   %.0f m   Hold L2", a.distance),
+  vh.draw.text(string.format("MAGNETO  Pulling %s   %.0f m   Hold L2", a.label:lower(),a.distance),
     0.02,0.10,0.024,0xA7E4FFFF,0)
 end
 
@@ -781,8 +891,11 @@ local function train_hover(dt, now, pos, drift, centered)
     return
   end
   if train.catch then
-    -- On the very next frame reclaim the car even during the initial
-    -- solver window. Leave the ordinary hard tether available for rebounds.
+    -- The bridge keeps the opposite locomotive fixed for 155 ms. Let the
+    -- solver finish a collision, but catch a miss before the next pass.
+    local travel = kick_travel(train, pos)
+    if not train.finished and now < train.catch.deadline and
+        travel < KICK_TRAVEL-0.001 and drift < TRAIN_TETHER then return end
     train.catch, train.resting, train.next_trim = nil, false, now
     lift_car(dt, now, false, pos, drift)
     return
@@ -796,16 +909,17 @@ local function train_hover(dt, now, pos, drift, centered)
     native("VEHICLE::_0x900563B76B45FEF7", target, deform_max)
   end
   if apply then
-    local speed = math.min(52.0, 1.55 / math.max(dt, 0.001))
-    train.catch, train.resting = true, false
+    local speed = math.min(52.0, KICK_TRAVEL / math.max(dt, 0.001))
+    train.catch = {x=pos.x,y=pos.y,z=pos.z,deadline=math.min(now+KICK_SETTLE_MS,kick.received+125)}
+    train.accepted, train.resting = train.accepted+1, false
     native("ENTITY::SET_ENTITY_ANGULAR_VELOCITY", target, {x=0,y=0,z=0})
     native("ENTITY::SET_ENTITY_VELOCITY", target, {x=kick.x*speed, y=kick.y*speed, z=0})
     return
   end
-  -- No velocity or rotation writes during the first 80 ms of contact.
-  -- Keep the hard tether active if a single engine knocks the car away.
-  if anchor.range and (not train.free_until or now>=train.free_until) and
-      (anchor.moving or drift>0.08 or not train.resting) then
+  -- The initial two-sided impact gets the same brief protection against
+  -- hover corrections. A large rebound still engages the tether at once.
+  if not train.finished and train.free_until and now<train.free_until and drift<TRAIN_TETHER then return end
+  if anchor.range and (anchor.moving or drift>0.08 or not train.resting) then
     train.resting = drift<=0.08 and not anchor.moving
     train.next_trim = now+100
     lift_car(dt, now, false, pos, drift)
@@ -852,13 +966,13 @@ local function update_train(now, request, centered)
       stop_press()
       release_pressure()
       last_impulse = -10000
-      train = {status="queued", deadline=now + 2000}
+      train = {status="queued", deadline=now + 2000, received=0, accepted=0, peak=0}
     end
   end
   if not train then return end
   if train.finished then
     if now >= train.finished then stop_train(false) end
-  elseif now >= train.deadline or now - last_train_ready > 3000 then
+  elseif now >= train.deadline or now - last_train_ready > (train.status=="loading" and 4500 or 3000) then
     vh.notify(train.sent and "Train collision timed out" or "Lift the car and try again")
     stop_train(true)
   elseif not train.sent and centered then
@@ -912,9 +1026,10 @@ local function refresh_page()
   page:info("LB + D-pad Left: Magneto on/off")
   page:info("LB + D-pad Up: maximum deformation")
   page:info("LB + D-pad Down: switch between peds and vehicles")
+  page:info("In Ped mode, hold L2 on an occupant to pull them out and lift them.")
   page:info("LB + Y: group mode. Hold L2 to lift nearby vehicles and R1 to crush.")
   page:info("Follow crosshair is in LB + Up. Turn it off to use fixed lift height.")
-  page:info("Aim a pistol with L2 to lift a car or pull in an airborne plane.")
+  page:info("Aim with L2 to lift a vehicle or pull in a boat, helicopter or plane.")
   page:info("Hold L2 + R1 to crush. Release aim to drop.")
   page:info("Tap D-pad Down for trains or R2 to throw at 300 mph")
   page_dirty = false
@@ -923,6 +1038,8 @@ refresh_page()
 
 vh.on("menu_opened", function()
   menu_open = true
+  buffered_train_until = nil
+  if exiting_ped then exiting_ped, wait_for_aim_release = nil, true end
   clear_ray()
   close_settings()
 end)
@@ -947,6 +1064,9 @@ vh.on_frame(function()
   local down = pad and pad.down
   local request_train = lt and down and not down_latched and not pad.lb
   down_latched = not not down
+  if buffered_train_until and (not lt or pad.lb or now > buffered_train_until) then
+    buffered_train_until = nil
+  end
   local combo = pad and pad.lb and pad.left
   local ped_combo = pad and pad.lb and down and not (pad.left or pad.right or pad.up)
   local toggle_peds = ped_combo and not ped_latched
@@ -1036,7 +1156,7 @@ vh.on_frame(function()
   if (pad or mouse) and not aim_held then
     release_car(false,"aim released")
     vh.draw.text(group_mode and "MAGNETO  Hold L2 to lift nearby vehicles" or
-      ped_mode and "MAGNETO  Aim at a pedestrian" or "MAGNETO  Aim at a car or plane",
+      ped_mode and "MAGNETO  Aim at a pedestrian or occupant" or "MAGNETO  Aim at a vehicle",
       0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
   end
@@ -1056,7 +1176,7 @@ vh.on_frame(function()
         pending_nonce, last_aim_request = tostring(now), now
         vh.emit("jamie.magneto.aim", pending_nonce..",ped")
       end
-      vh.draw.text("MAGNETO  Aim at a pedestrian on foot", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
+      vh.draw.text("MAGNETO  Aim at a pedestrian or occupant", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     end
     return
   end
@@ -1075,8 +1195,18 @@ vh.on_frame(function()
     end
   end
   if not target then
-    vh.draw.text("MAGNETO  Aim at a car or plane", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
+    -- A native aim ray can return a few frames after the Down tap. Only
+    -- remember a fresh, currently available request in this L2 hold.
+    if request_train and now >= next_train and now-last_train_ready <= 3000 then
+      buffered_train_until = now + 300
+      vh.block_input("pad")
+    end
+    vh.draw.text("MAGNETO  Aim at a vehicle", 0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
     return
+  end
+  if buffered_train_until then
+    request_train = request_train or not anchor.plane
+    buffered_train_until = nil
   end
   if not valid_car(target) then release_car(true,"vehicle gone") return end
   local pos = native("ENTITY::GET_ENTITY_COORDS", target, true)
@@ -1090,13 +1220,16 @@ vh.on_frame(function()
     if not eligible_plane(target) then release_car(true,"ownership or attachment") return end
     plane_distance = math.sqrt((origin.x-pos.x)^2+(origin.y-pos.y)^2+(origin.z-pos.z)^2)
     anchor.distance = plane_distance
-    if not (plane_distance <= PLANE_REACH) then release_car(false,"out of range") return end
+    if not (plane_distance <= anchor.reach) then release_car(false,"out of range") return end
   end
   if now - last_held >= 100 then
     last_held = now
     vh.emit("jamie.magneto.held", car_key)
   end
-  if train and (train.kick or train.catch or (train.free_until and now < train.free_until)) then
+  -- Keep the car over the collision line during the run-up. Releasing L2 still
+  -- releases it immediately, and tracking resumes after the first impact.
+  if train and (train.status == "incoming" or train.status == "approach" or
+      train.kick or train.catch or (train.free_until and now < train.free_until)) then
     anchor.moving = false
   else
     follow_aim(anchor, pos, now, false)
@@ -1122,7 +1255,7 @@ vh.on_frame(function()
       pull_plane(anchor,pos,now,dt,drift)
       return
     end
-    vh.log(string.format("Magneto plane arrived at %.0f m",plane_distance))
+    vh.log(string.format("Magneto craft arrived at %.0f m",plane_distance))
     anchor.pulling = nil
   end
   if centered then lift_locked = true end
@@ -1152,7 +1285,7 @@ vh.on_frame(function()
     press_status == "armed" and "Crushing" or
     press_status == "failed" and "Impacts unavailable" or
     now - last_ready > 3000 and "Press Insert to reload" or "Positioning"
-  local prefix = anchor.plane and string.format("MAGNETO  Plane %.0f m   ",plane_distance) or "MAGNETO  "
+  local prefix = anchor.plane and string.format("MAGNETO  %s %.0f m   ",anchor.label,plane_distance) or "MAGNETO  "
   vh.draw.text(prefix .. label .. (pressing and string.format("  %.0f%%", pressure * 100) or ""),
     0.02, 0.10, 0.024, 0xA7E4FFFF, 0)
 end)
@@ -1164,4 +1297,4 @@ vh.on_unload(function()
   dropped = nil
 end)
 
-vh.log("Magneto 0.2.11 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts, R1 crushes.")
+vh.log("Magneto 0.2.15 loaded. LB + Left toggles Magneto, LB + Down peds, LB + Y group. L2 lifts or pulls occupants, R1 crushes.")

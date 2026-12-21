@@ -105,18 +105,28 @@ vh.native=function(name,...)
     if target_entity then args[2].selected=target_entity end
     return target_entity~=nil
   end
-  if name=="PED::GET_VEHICLE_PED_IS_USING" then return own_car end
+  if name=="PED::GET_VEHICLE_PED_IS_USING" then
+    if args[1]==player then return own_car end
+    return args[1].vehicle
+  end
+  if name=="PED::_WARP_PED_OUT_OF_VEHICLE" and warp_missing then error("native unavailable") end
   if name=="VEHICLE::_0x900563B76B45FEF7" then
     args[1].deformation=args[2]
   end
-  if name=="ENTITY::DOES_ENTITY_EXIST" then return args[1]~=nil end
+  if name=="ENTITY::DOES_ENTITY_EXIST" then return args[1]~=nil and not args[1].gone end
+  if name=="ENTITY::IS_ENTITY_VISIBLE" then return not args[1].hidden end
   if name=="ENTITY::IS_ENTITY_A_VEHICLE" then return args[1].kind=="vehicle" end
   if name=="ENTITY::IS_ENTITY_IN_AIR" then return args[1].airborne or false end
+  if name=="PED::IS_PED_SWIMMING" then return args[1].swimming or false end
+  if name=="PLAYER::VI_GET_SECONDARY_PLAYER_PED" then return secondary_player end
   if name=="ENTITY::IS_ENTITY_ATTACHED" then return args[1].attached or false end
+  if name=="ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY" then return args[1].attached_to==args[2] end
   if name=="VEHICLE::_0x535078529427C5E3" then return args[1]==0xc900111122223333 end
   if name=="ENTITY::IS_ENTITY_A_PED" then return args[1].kind=="ped" end
   if name=="PED::IS_PED_A_PLAYER" then return args[1]==player or args[1].human_player or false end
-  if name=="PED::IS_PED_ON_FOOT" then return not args[1].seated end
+  if name=="PED::IS_PED_ON_FOOT" then return not (args[1].seated or args[1].exiting) end
+  if name=="PED::IS_PED_GETTING_INTO_A_VEHICLE" then return args[1].entering or false end
+  if name=="PED::IS_PED_DEAD_OR_DYING" then return args[1].dying or args[1].dead or false end
   if name=="PED::IS_PED_IN_ANY_VEHICLE" then return args[1].seated or false end
   if name=="PED::IS_PED_HUMAN" then return not args[1].animal end
   if name=="ENTITY::GET_ENTITY_HEALTH" then return args[1].hp or 100 end
@@ -439,6 +449,67 @@ hooks.unload()
 assert(focus_title==nil)
 ''')
 
+# A brief Down tap may precede either the direct aim result or native ray.
+# Consume it on acquisition once, then wait for the normal lift to finish.
+for source in ["direct", "ray"]:
+    lua = load_mod()
+    lua.globals().source = source
+    lua.execute(r'''
+hotkeys.F18()
+hooks["jamie.magneto.railstatus"](nil,"ready")
+pad_state={lt=1,down=true}
+frame(100)
+assert(last_call("block_input").args[1]=="pad")
+pad_state.down=false
+frame(150)
+if source=="direct" then
+  aim_entity=car
+else
+  ray_entity=car
+  local nonce=last_call("jamie.magneto.aim").args[1]
+  hooks["jamie.magneto.aimhit"](nil,nonce..",c900111122223333,0000444455556666")
+end
+frame(400)
+assert(last_call("text").args[1]:find("Lifting"))
+assert(not last_call("jamie.magneto.train"))
+car.z=5
+frame(450)
+frame(500)
+assert(count_calls("jamie.magneto.train")==1)
+assert(last_call("jamie.magneto.train").args[1]==last_call("jamie.magneto.held").args[1])
+''')
+
+for cancel in ["expired", "release", "menu", "off", "ped", "group", "settings",
+               "lb", "no_aim", "no_bridge"]:
+    lua = load_mod()
+    lua.globals().cancel = cancel
+    lua.execute(r'''
+hotkeys.F18()
+local rail=hooks["jamie.magneto.railstatus"]
+if cancel~="no_bridge" then rail(nil,"ready") end
+pad_state={lt=cancel=="no_aim" and 0 or 1,down=true}
+frame(100)
+pad_state.down=false
+if cancel=="release" then pad_state.lt=0; mouse_state={right=true}; frame(120)
+elseif cancel=="menu" then hooks.menu_opened(); hooks.menu_closed()
+elseif cancel=="off" then hotkeys.F18(); hotkeys.F18()
+elseif cancel=="ped" or cancel=="group" then
+  local toggle=pages[1].items[cancel=="ped" and "Ped mode" or "Group mode"].fn
+  toggle(true); toggle(false)
+elseif cancel=="settings" then
+  pad_state={lt=1,lb=true,up=true}; frame(120)
+  back=true; pad_state={lt=1}; frame(140)
+elseif cancel=="lb" then pad_state.lb=true; frame(120)
+elseif cancel=="no_bridge" then rail(nil,"ready") end
+aim_entity=car
+pad_state={lt=1,down=cancel=="no_aim"}
+frame(cancel=="expired" and 401 or 200)
+assert(last_call("jamie.magneto.held"))
+car.z=5
+frame(500)
+assert(not last_call("jamie.magneto.train") and car.deformation==1)
+''')
+
 # A single D-pad press queues while lifting. Trains supersede R1 until the
 # collision settles, with no repeated launches while the button is held.
 lua = load_mod(64)
@@ -512,8 +583,63 @@ frame(9000)
 assert(count_calls(train)==2)
 ''')
 
+# Give the physical Hauler run up to 450 ms without hover overwrites. A
+# strike replaces the run-up timer with a fresh 80 ms, even after a retry.
+for phase in ["expired", "strike", "retry", "drift", "release"]:
+    lua = load_mod()
+    lua.globals().phase = phase
+    lua.execute(r'''
+hotkeys.F18()
+aim_entity=car
+pad_state={lt=1}
+local rail=hooks["jamie.magneto.railstatus"]
+local velocity="ENTITY::SET_ENTITY_VELOCITY"
+local cam="CAM::GET_GAMEPLAY_CAM_COORD"
+rail(nil,"ready")
+frame(100)
+car.z=5
+pad_state.down=true
+frame(200)
+rail(nil,"incoming")
+frame(220)
+rail(nil,"approach")
+local writes, reads=count_calls(velocity),count_calls(cam)
+car.x=12.4
+frame(380)
+assert(last_call("text").args[1]:find("incoming"))
+assert(car.gravity==false and count_calls(velocity)==writes and count_calls(cam)==reads)
+if phase=="drift" then
+  car.x=13.8
+  frame(400)
+  assert(car.x==12 and count_calls(velocity)==writes+1)
+elseif phase=="release" then
+  pad_state.lt=0
+  frame(400)
+  assert(car.gravity and car.deformation==1 and last_call("jamie.magneto.train").args[1]=="off")
+elseif phase=="expired" then
+  rail(nil,"approach")
+  frame(669)
+  assert(count_calls(velocity)==writes)
+  frame(670)
+  assert(count_calls(velocity)==writes+1 and last_call(velocity).args[2].x<0)
+  assert(count_calls(cam)==reads) -- keep the same anchor while awaiting strike
+else
+  if phase=="retry" then frame(630) end
+  local strike=now
+  rail(nil,"strike")
+  frame(strike+40)
+  rail(nil,"approach")
+  rail(nil,"strike")
+  frame(strike+79)
+  assert(last_call("text").args[1]:find("closing"))
+  assert(count_calls(velocity)==writes and count_calls(cam)==reads)
+  frame(strike+80)
+  assert(count_calls(velocity)==writes+1 and last_call(velocity).args[2].x<0)
+end
+''')
+
 # An aligned locomotive can request one bounded impulse per sequence number.
-# It must survive that frame's hover control and be caught on the next frame.
+# Hover waits for contact to settle, or catches a missed impulse early.
 lua = load_mod(53)
 lua.execute(r'''
 hotkeys.F18()
@@ -523,6 +649,8 @@ local rail=hooks["jamie.magneto.railstatus"]
 local kick=hooks["jamie.magneto.railkick"]
 local velocity="ENTITY::SET_ENTITY_VELOCITY"
 local scale="VEHICLE::_0x900563B76B45FEF7"
+local summaries={}
+vh.log=function(msg) if msg:find("Magneto train kicks") then summaries[#summaries+1]=msg end end
 rail(nil,"ready")
 frame(100)
 local key=last_call("jamie.magneto.held").args[1]
@@ -551,37 +679,124 @@ assert(count_calls(velocity)==writes+1 and math.abs(v.x-18.6)<0.001 and math.abs
 assert(count_calls(scale)==boosts+1 and car.deformation==53 and store.deform_max==53)
 car.x=13.55
 kick(nil,key..",1,1,0")
-frame(285) -- catch immediately, even within the first 80 ms
+frame(285) -- a miss used the full travel budget, so catch it immediately
 assert(car.x==12 and last_call(velocity).args[2].x==0)
 kick(nil,key..",2,-1,0")
 frame(301)
 assert(last_call(velocity).args[2].x==-52)
+local before=count_calls(velocity)
 frame(317)
+frame(380)
+assert(count_calls(velocity)==before)
+frame(381)
 assert(last_call(velocity).args[2].x==0)
 boosts=count_calls(scale)
 kick(nil,key..",1,1,0")
-frame(333)
+frame(400)
 kick(nil,key..",3,1,0")
-frame(460) -- stale
+frame(527) -- stale
 kick(nil,key..",3,1,0")
-frame(476)
+frame(543)
 car.x=12.7
 kick(nil,key..",4,1,0")
-frame(492) -- target out of centre
+frame(559) -- target out of centre
 car.x=12
-frame(508)
+frame(575)
 assert(count_calls(scale)==boosts)
 kick(nil,key..",5,0,1")
-frame(524)
+frame(591)
 assert(last_call(velocity).args[2].y==52)
-frame(540)
+frame(607)
 kick(nil,key..",6,1,0")
 rail(nil,"closed")
-frame(556)
+frame(623)
 kick(nil,key..",6,1,0")
-frame(572)
+frame(639)
 assert(count_calls(scale)==boosts+1 and last_call(velocity).args[2].x==0)
 assert(count_calls("jamie.magneto.press")==0)
+assert(#summaries==0)
+frame(957)
+assert(#summaries==1 and summaries[1]:find("3 accepted, 3 dropped, peak travel 1.55 m",1,true))
+''')
+
+# At 20 FPS a braced hit should get two physics steps before the hover
+# resumes. Releasing aim interrupts the second pass even while R1 is held.
+lua = load_mod()
+lua.execute(r'''
+hotkeys.F18()
+pad_state={lt=1}
+aim_entity=car
+local rail=hooks["jamie.magneto.railstatus"]
+local kick=hooks["jamie.magneto.railkick"]
+local velocity="ENTITY::SET_ENTITY_VELOCITY"
+local angular="ENTITY::SET_ENTITY_ANGULAR_VELOCITY"
+local coords="ENTITY::SET_ENTITY_COORDS_NO_OFFSET"
+local summaries={}
+vh.log=function(msg) if msg:find("Magneto train kicks") then summaries[#summaries+1]=msg end end
+rail(nil,"ready")
+hooks["jamie.magneto.status"](nil,"ready")
+frame(100)
+local key=last_call("jamie.magneto.held").args[1]
+car.z=5
+pad_state.down,pad_state.rb=true,true
+frame(200)
+rail(nil,"strike")
+car.x=13.25
+local moves=count_calls(velocity)
+frame(250)
+assert(car.x==13.25 and count_calls(velocity)==moves and count_calls(coords)==0)
+frame(300)
+assert(car.x==12 and count_calls(coords)==1)
+kick(nil,key..",2,1,0")
+frame(350)
+assert(math.abs(last_call(velocity).args[2].x-31)<0.001)
+moves=count_calls(velocity)
+local turns=count_calls(angular)
+car.x=12.35
+frame(400)
+assert(count_calls(velocity)==moves and count_calls(angular)==turns and count_calls(coords)==1)
+frame(450)
+assert(count_calls(velocity)==moves+1 and last_call(velocity).args[2].x<0)
+car.x=12
+frame(500)
+frame(550)
+kick(nil,key..",3,-1,0")
+frame(600)
+assert(math.abs(last_call(velocity).args[2].x+31)<0.001)
+car.x=11.39
+pad_state.lt=0
+frame(650)
+assert(last_call("jamie.magneto.train").args[1]=="off")
+assert(last_call(velocity).args[2].x==0 and car.gravity and car.deformation==1)
+assert(#summaries==1 and summaries[1]:find("2 accepted, 0 dropped, peak travel 0.61 m",1,true))
+moves=count_calls(velocity)
+kick(nil,key..",4,1,0")
+frame(900)
+assert(count_calls(velocity)==moves and #summaries==1 and not last_call("jamie.magneto.press"))
+''')
+
+# The 1.70 m anchor restraint catches a rebound even if the impulse started
+# off centre and the car travelled less than its 1.55 m individual budget.
+lua = load_mod()
+lua.execute(r'''
+hotkeys.F18()
+pad_state={lt=1}
+aim_entity=car
+local rail=hooks["jamie.magneto.railstatus"]
+rail(nil,"ready")
+frame(100)
+local key=last_call("jamie.magneto.held").args[1]
+car.z=5
+pad_state.down=true
+frame(200)
+rail(nil,"strike")
+car.x=12.4
+hooks["jamie.magneto.railkick"](nil,key..",1,1,0")
+frame(220)
+assert(last_call("ENTITY::SET_ENTITY_VELOCITY").args[2].x==52)
+car.x=13.72
+frame(240)
+assert(car.x==12 and last_call("ENTITY::SET_ENTITY_VELOCITY").args[2].x==0)
 ''')
 
 for outcome, contacts in [("hit", "2/2"), ("partial", "1/2"), ("miss", "0/2"), ("closed", "Noses touched")]:
@@ -1004,6 +1219,30 @@ assert(count_calls("ENTITY::SET_ENTITY_VELOCITY")==writes)
 ''')
 print("Airborne plane range, tracking, fixed aim, velocity pull, handoff, drop and stale hit checks passed")
 
+for tag, distance, expected in (("boat", 355, True), ("heli", 1150, True),
+                                ("boat", 560, False), ("heli", 2520, False),
+                                ("other", 150, False)):
+    lua = load_mod()
+    lua.globals().tag, lua.globals().distance, lua.globals().expected = tag, distance, expected
+    lua.execute(r'''
+hotkeys.F18()
+camera_pos={x=0,y=0,z=2}
+car.x,car.y,car.z=0,distance,tag=="heli" and 180 or 1
+ray_entity=car
+pad_state={lt=1}
+frame(100)
+hooks["jamie.magneto.aimhit"](nil,"100,c900111122223333,0000444455556666,"..tag)
+frame(145)
+if expected then
+  local vel=last_call("ENTITY::SET_ENTITY_VELOCITY").args[2]
+  assert(vel.y<0 and (tag~="heli" or vel.z<0))
+  assert(last_call("text").args[1]:find(tag=="boat" and "Pulling boat" or "Pulling helicopter"))
+else
+  assert(not last_call("jamie.magneto.held") and not last_call("ENTITY::SET_ENTITY_VELOCITY"))
+end
+''')
+print("Helicopter and boat grabs, distance limits, and invalid type checks passed")
+
 lua = load_mod()
 lua.execute(r'''
 hotkeys.F18()
@@ -1013,7 +1252,7 @@ frame(50)
 assert(pages[1].items["Ped mode"].on)
 pad_state={lt=1,rb=true}
 for i,v in ipairs({car,player, {kind="ped",human_player=true}, {kind="ped",animal=true},
-  {kind="ped",mission=true}, {kind="ped",seated=true}, {kind="ped",dead=true},
+  {kind="ped",mission=true}, {kind="ped",seated=true,x=12,y=0,z=0}, {kind="ped",dead=true},
   {kind="ped",x=88,y=0,z=0}}) do
   aim_entity=v
   frame(100+i*10)
@@ -1038,18 +1277,18 @@ pad_state.rb=true
 for t=1200,5400,100 do frame(t) end
 assert(count_calls("PED::EXPLODE_PED_HEAD")==0)
 assert(last_call("jamie.magneto.pedfx").args[1]:sub(-2)==",8")
-frame(5580)
+frame(5900)
 assert(last_call("jamie.magneto.pedfx").args[1]=="off")
 assert(last_call("PED::APPLY_DAMAGE_TO_PED").args[2]>100)
 local n=count_calls("jamie.magneto.held")
-frame(5590)
+frame(5910)
 assert(count_calls("jamie.magneto.held")==n)
 pad_state={lt=0}
-frame(5600)
+frame(5920)
 aim_entity=nil
 ray_entity=other
 pad_state.lt=1
-frame(5850)
+frame(6150)
 local nonce=last_call("jamie.magneto.aim").args[1]:match("^(%d+),ped$")
 assert(nonce)
 hooks["jamie.magneto.aimhit"](nil,nonce..",0000000000000003,0000000000000000")
@@ -1071,7 +1310,131 @@ hooks.unload()
 ''')
 print("Ped mode filters, controls, pose reset, aim ray, finishing effect and vehicle handoff passed")
 
-# A successful bridge call must not trigger the fallback a few frames later.
+# Leave the transition under test control. A successful exit request does
+# not mean the game has released the seat or finished the exit animation.
+SEATED = r'''
+hotkeys.F18()
+pages[1].items["Ped mode"].fn(true)
+pad_state={lt=1,rb=true}
+camera_pos={x=0,y=0,z=2}
+car.x,car.y=0,12
+other.x,other.y,other.seated,other.vehicle=0.2,12,true,car
+aim_entity=other
+warp,leave="PED::_WARP_PED_OUT_OF_VEHICLE","TASK::TASK_LEAVE_ANY_VEHICLE"
+velocity="ENTITY::SET_ENTITY_VELOCITY"
+function no_lift()
+  for _,name in ipairs({velocity,"ENTITY::SET_ENTITY_COORDS_NO_OFFSET","TASK::TASK_KNOCKED_OUT",
+                        "jamie.magneto.held","jamie.magneto.pedfx","PED::APPLY_DAMAGE_TO_PED"}) do
+    assert(not last_call(name),name)
+  end
+end
+'''
+for case in ("direct", "car", "boat", "helicopter", "seat_attachment", "fallback"):
+    lua = load_mod()
+    lua.globals().case = case
+    lua.execute(SEATED + r'''
+local key="c900111122223333,0000444455556666"
+warp_missing=case=="fallback"
+if case=="seat_attachment" then other.attached,other.attached_to=true,car end
+if case=="car" or case=="boat" or case=="helicopter" then
+  -- The free-aim buffer contains a vehicle. Only the native ray returns
+  -- the selected occupant, whose two-cell key must survive losing aim.
+  car[case]=true
+  aim_entity,ray_entity=car,other
+  frame(100)
+  no_lift()
+  assert(not last_call(warp) and not last_call(leave))
+  local nonce=last_call("jamie.magneto.aim").args[1]:match("^(%d+),ped$")
+  key="0000000000000003,feed0123456789ab"
+  hooks["jamie.magneto.aimhit"](nil,nonce..","..key)
+end
+frame(120)
+assert(last_call(warp) and last_call(warp).args[1]==other,case)
+if warp_missing then
+  local a=last_call(leave).args
+  assert(a[1]==other and a[2]==0 and a[3]==0)
+end
+-- Moving the reticle onto a second NPC must not change the pending target.
+aim_entity,ray_entity={kind="ped",x=-1,y=13,z=1},nil
+for t=150,550,50 do frame(t) end
+other.attached,other.attached_to,other.vehicle=false,nil,nil
+frame(600)
+other.seated,other.exiting=false,true
+frame(650)
+no_lift()
+if case=="boat" then other.swimming=true
+elseif case=="helicopter" then other.airborne=true
+else other.exiting=false end
+frame(700)
+local lift=last_call(velocity)
+assert(lift and lift.args[1]==other and lift.args[2].z>0,case)
+assert(last_call("jamie.magneto.held").args[1]==key)
+assert(last_call("jamie.magneto.pedfx").args[1]==key..",0")
+assert(count_calls(warp)==1 and count_calls(leave)==(warp_missing and 1 or 0))
+assert(not car.kept and not last_call("jamie.magneto.press") and not last_call("jamie.magneto.train"))
+local n=count_calls(velocity)
+pad_state.lt=0
+frame(750)
+frame(1000)
+assert(count_calls(velocity)==n and last_call("jamie.magneto.pedfx").args[1]=="off")
+hooks.unload()
+''')
+
+for case in ("player", "human_player", "mission", "animal", "dead", "dying", "hidden", "attached", "entering",
+             "own_car", "mission_car", "attached_car", "missing_car", "too_far"):
+    lua = load_mod()
+    lua.globals().case = case
+    lua.execute(SEATED + r'''
+if case=="player" then aim_entity,player.seated,own_car=player,true,car
+elseif case=="own_car" then own_car=car
+elseif case=="mission_car" then car.mission=true
+elseif case=="attached_car" then car.attached=true
+elseif case=="missing_car" then other.vehicle=nil
+elseif case=="too_far" then car.y,other.y=90,90
+else other[case]=true end
+frame(100)
+frame(400)
+assert(not last_call(warp) and not last_call(leave),case)
+no_lift()
+''')
+
+for case in ("release", "menu", "off", "lost_weapon", "switch_car", "car_gone", "protected", "timeout"):
+    lua = load_mod()
+    lua.globals().case = case
+    lua.execute(SEATED + r'''
+frame(100)
+assert(count_calls(warp)==1)
+if case=="release" then pad_state.lt=0
+elseif case=="menu" then hooks.menu_opened()
+elseif case=="off" then hotkeys.F18()
+elseif case=="lost_weapon" then held_weapon=456
+elseif case=="switch_car" then other.vehicle={kind="vehicle",x=0,y=13,z=0}
+elseif case=="car_gone" then car.gone=true
+elseif case=="protected" then other.mission=true
+elseif case=="timeout" then
+  for t=200,4800,100 do frame(t) end
+  assert(count_calls(warp)==1 and not last_call(leave))
+  no_lift()
+  pad_state.lt=0
+  frame(4900)
+  pad_state.lt=1
+  frame(5000)
+  assert(count_calls(warp)==2) -- only a fresh aim can retry
+  return
+end
+frame(200)
+if case=="menu" then hooks.menu_closed() end
+if case=="off" then hotkeys.F18() end
+pad_state.lt,held_weapon,other.mission,car.gone=1,123,false,false
+aim_entity,other.vehicle,other.seated=nil,nil,false
+frame(400)
+assert(count_calls(warp)==1 and not last_call(leave),case)
+no_lift()
+hooks.unload()
+''')
+print("Seated NPC selection, one exit, on-foot handoff, player and mission guards, cancellation and timeout passed")
+
+# Accepted cuts stay alive until the delayed finishing damage.
 lua = load_mod()
 lua.execute(r'''
 hotkeys.F18()
@@ -1093,11 +1456,12 @@ assert(table.concat(stages)=="012345678")
 hooks["jamie.magneto.pedresult"](nil,"accepted")
 for t=4250,5200,50 do frame(t) end
 assert(last_call("jamie.magneto.pedfx").args[1]=="off")
-assert(count_calls("PED::APPLY_DAMAGE_TO_PED")==count)
+assert(count_calls("PED::APPLY_DAMAGE_TO_PED")==count+1)
+assert(last_call("PED::APPLY_DAMAGE_TO_PED").args[2]>100)
 assert(count_calls("jamie.magneto.pedfx")==10)
 hooks.unload()
 ''')
-print("All eight pressure events emitted once, accepted finish suppresses damage fallback")
+print("All eight pressure events emitted once; accepted cuts precede finishing damage")
 
 lua = load_mod()
 lua.execute(r'''

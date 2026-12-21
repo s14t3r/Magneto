@@ -3,13 +3,19 @@
 // belong to this feature. Never manipulate the game's rail network.
 namespace rail {
 constexpr uint64_t freight=0x9C1EF98E53D915CFull; // Kerosene vehicles.txt, freight
-constexpr float impact_speed=67.056f; // 150 mph for each approaching locomotive
+constexpr float impact_speed=134.112f; // Same 300 mph launch request as R2.
 constexpr ULONGLONG staging_ms=420, approach_ms=600;
-constexpr ULONGLONG free_ms=160, close_begin_ms=1520, closed_ms=2200, squeeze_ms=2700;
-constexpr ULONGLONG first_retry_ms=220, retry_interval_ms=225;
+constexpr ULONGLONG free_ms=160, close_begin_ms=1680, closed_ms=2360, squeeze_ms=2860;
+constexpr ULONGLONG carrier_retry_ms=140;
+constexpr ULONGLONG first_retry_ms=220, retry_interval_ms=250, brace_ms=155;
 constexpr float run_up=impact_speed*0.001f*approach_ms;
 constexpr char response[]="jamie.magneto.railstatus";
 
+struct CarrierPass {
+    unsigned number=0,contacts=0;
+    ULONGLONG start=0;
+    std::array<float,2> gap{1000,1000},offset{1000,1000};
+};
 struct Run {
     Entity held{},requested{},target{};
     ULONGLONG beat=0,queued=0,started=0,cooldown=0;
@@ -24,6 +30,12 @@ struct Run {
     unsigned passes=0,kicks=0,braced=0;
     int fixed=-1;
     std::array<float,2> peak{};
+    std::array<float,2> launch_peak{}, measured_speed{};
+    std::array<Vector3,2> last_front{};
+    ULONGLONG front_time=0;
+    unsigned ram_contacts=0;
+    CarrierPass pass{};
+    bool carriers=false;
     float minimum_gap=1000.0f;
     unsigned contacts=0,attempts=0;
     bool retiring=false;
@@ -58,7 +70,8 @@ void on_request(const char*,const char* json,void*) {
 bool still_held(ULONGLONG now) {
     const auto car=run.target;
     if (car!=run.requested || car!=run.held || !car.valid() ||
-        now-run.beat>550 || now-run.queued>5500 || !exists(car) || !ENTITY::IS_ENTITY_A_VEHICLE(car))
+        now-run.beat>550 || (run.started ? now-run.started>5500 : now-run.queued>4000) ||
+        !exists(car) || !ENTITY::IS_ENTITY_A_VEHICLE(car))
         return false;
     const auto player=PLAYER::PLAYER_PED_ID();
     if (!exists(player) || PED::GET_VEHICLE_PED_IS_USING(player,FALSE)==car) return false;
@@ -69,6 +82,7 @@ bool still_held(ULONGLONG now) {
 }
 
 void remove_pair(bool unload=false) {
+    ram_carrier::stop();
     bool waiting=false;
     for (auto& engine:run.engines) {
         if (!exists(engine)) { engine={}; continue; }
@@ -122,6 +136,7 @@ void drive(int i,Entity player,float approach) {
     ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(engine,player,TRUE);
     ENTITY::SET_ENTITY_ANGULAR_VELOCITY(engine,{});
     ENTITY::SET_ENTITY_VELOCITY(engine,{run.side.x*speed,run.side.y*speed,0});
+    if (approach>=impact_speed) VEHICLE::SET_VEHICLE_FORWARD_SPEED(engine,approach,FALSE);
 }
 void place(int i,float gap) {
     const auto engine=run.engines[i];
@@ -196,6 +211,11 @@ void launch(ULONGLONG now) {
     run.fixed=-1;
     run.last_pass=0;
     run.peak={};
+    run.launch_peak=run.measured_speed={};
+    run.ram_contacts=0;
+    run.pass={};
+    run.front_time=0;
+    run.carriers=false;
     run.rolling=run.parts=false;
     run.strike=0;
     run.measured=run.retry=false;
@@ -241,6 +261,15 @@ void launch(ULONGLONG now) {
     run.side=heading_axis(run.centre,ENTITY::GET_ENTITY_COORDS(player,TRUE));
     run.health=VEHICLE::GET_VEHICLE_BODY_HEALTH(run.target);
     run.deform=VEHICLE::_0x67DBA2EBEC606795(run.target);
+    // Off-track engines can be kinematic even after being unfrozen. Stage
+    // two physics-enabled vehicle bodies while both engines are still hidden.
+    if (!ram_carrier::prepare(run.target,run.centre,run.side,run.panel[0],run.panel[1],run_up,
+            []{return still_held(GetTickCount64()) && exists(run.engines[0]) && exists(run.engines[1]);}))
+        logLine("MagnetoPress: Hauler staging unavailable, using direct locomotive launch");
+    if (!still_held(GetTickCount64()) || !exists(run.engines[0]) || !exists(run.engines[1])) {
+        finish("cancelled"); return;
+    }
+    run.centre=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(run.target,run.mid);
     for (int i=0;i<2;++i) {
         const auto engine=run.engines[i];
         place(i,run_up);
@@ -255,7 +284,7 @@ void launch(ULONGLONG now) {
     }
     run.started=GetTickCount64();
     notify("incoming");
-    logLine("MagnetoPress: staged two freight locomotives for 150 mph approach");
+    logLine("MagnetoPress: staged two freight locomotives for 300 mph launch");
 }
 
 float nose_depth(int i,Vector3 point) {
@@ -332,6 +361,139 @@ void measure_speed() {
         if (std::isfinite(speed)) run.peak[i]=std::max(run.peak[i],speed);
     }
 }
+// Measure the moving collision front before repositioning the visual mesh.
+// Never count the visual mesh's own scripted travel as physical speed.
+void measure_fronts(ULONGLONG now) {
+    for (int i=0;i<2;++i) {
+        const auto p=run.carriers ? ram_carrier::nose(i) : ENTITY::GET_ENTITY_COORDS(run.engines[i],TRUE);
+        if (run.front_time && now>run.front_time) {
+            const auto q=run.last_front[i];
+            const float v=sign_for(i)*((q.x-p.x)*run.side.x+(q.y-p.y)*run.side.y)*
+                          (1000.f/static_cast<float>(now-run.front_time));
+            if (v>0.f && v<impact_speed*2.f) run.measured_speed[i]=std::max(run.measured_speed[i],v);
+        }
+        run.last_front[i]=p;
+    }
+    run.front_time=now;
+}
+bool launch_carriers(float gap,ULONGLONG now,unsigned number) {
+    for (int i=0;i<2;++i) {
+        ENTITY::SET_ENTITY_COLLISION(run.engines[i],FALSE,TRUE,FALSE);
+        place(i,gap);
+    }
+    if (!ram_carrier::launch(run.centre,run.side,run.panel[0],run.panel[1],gap,impact_speed)) {
+        logLine("MagnetoPress: Hauler launch unavailable, switching to locomotive collision");
+        return false;
+    }
+    run.carriers=true;
+    run.pass={number,0,now};
+    run.launch_peak=run.measured_speed={};
+    run.front_time=0; // Reset after repositioning. Never measure the reset as motion.
+    measure_fronts(now);
+    if (number==1) notify("approach");
+    return true;
+}
+bool log_carriers() {
+    const auto& p=run.pass;
+    const float health=VEHICLE::GET_VEHICLE_BODY_HEALTH(run.target);
+    const float deform=VEHICLE::_0x67DBA2EBEC606795(run.target);
+    char message[380];
+    std::snprintf(message,sizeof(message),
+        "MagnetoPress: Hauler pass %u, speed %.1f/%.1f m/s, measured motion %.1f/%.1f m/s, "
+        "min signed gap %.2f/%.2f m, min offset %.2f/%.2f m, physics+collision %d/%d, "
+        "direct body contacts %u/2, held body %.3f -> %.3f, deformation %.4f -> %.4f",
+        p.number,run.launch_peak[0],run.launch_peak[1],run.measured_speed[0],run.measured_speed[1],
+        p.gap[0],p.gap[1],p.offset[0],p.offset[1],ram_carrier::physics(0),ram_carrier::physics(1),
+        (p.contacts&1u)+(p.contacts>>1),run.health,health,run.deform,deform);
+    logLine(message);
+    // A momentary touch alone is not evidence of a substantial impact.
+    return p.contacts==3 && (deform-run.deform>=0.08f || run.health-health>=0.15f);
+}
+void approach(Entity player,ULONGLONG now,ULONGLONG elapsed,ULONGLONG arrive) {
+    if (!run.rolling) {
+        // Even on a slow frame, give the physics bodies one real simulation
+        // interval before the clamp takes over.
+        const float gap=elapsed<arrive ? impact_speed*0.001f*static_cast<float>(arrive-elapsed) : 0.18f;
+        // If a frame skipped most of the run-up, give the cabs room for
+        // a physical launch instead of spawning inside the side panels.
+        run.rolling=true;
+        if (ram_carrier::ready() && launch_carriers(std::max(gap,4.0f),now,1)) return;
+        ram_carrier::stop();
+        ram(player,gap);
+        measure_fronts(now);
+        if (elapsed<arrive) return;
+    } else if (run.carriers) {
+        if (ram_carrier::active()) {
+            const auto previous=run.last_front;
+            const float dt=std::clamp(static_cast<float>(now-run.front_time)*0.001f,0.008f,0.080f);
+            const bool second=run.pass.number==2;
+            float speeds[2]={impact_speed,impact_speed};
+            measure_fronts(now);
+            bool aligned=true, closing=false;
+            for (int i=0;i<2;++i) {
+                const float speed=ram_carrier::speed(i);
+                if (std::isfinite(speed)) run.launch_peak[i]=std::max(run.launch_peak[i],speed);
+                const auto p=run.last_front[i];
+                const float depth=nose_depth(i,p);
+                const float off=distance(p,along(run.centre,sign_for(i)*depth));
+                const float gap=depth-run.panel[i];
+                run.pass.gap[i]=std::min(run.pass.gap[i],gap);
+                run.pass.offset[i]=std::min(run.pass.offset[i],off);
+                if (ram_carrier::touching(i,run.target)) run.pass.contacts|=1u<<i;
+                run.ram_contacts|=run.pass.contacts;
+                if (!(off<4.f && depth>=-0.1f && depth<run_up+10.f)) aligned=false;
+                if (!(run.pass.contacts&(1u<<i)) && depth>0.f &&
+                    nose_depth(i,previous[i])-depth>0.01f) closing=true;
+                if (off<4.f && depth>=-4.f && depth<run_up+10.f)
+                    place(i,std::max(0.f,gap));
+                // Don't drive a connected cab through the car while waiting
+                // for its opposite. On the retry aim the last step at the panel.
+                if (run.pass.contacts&(1u<<i)) speeds[i]=0;
+                else if (second) speeds[i]=std::clamp((gap+0.16f)/dt,8.f,impact_speed);
+            }
+            // Give a moving cab a few more physics steps if drag or low FPS
+            // left it just short. Never keep driving through the centre.
+            const bool in_time=second ? now-run.pass.start<carrier_retry_ms :
+                (elapsed<arrive || (closing && elapsed<arrive+100));
+            if (aligned && run.pass.contacts!=3 && in_time) {
+                ram_carrier::drive(speeds[0],speeds[1]);
+                return;
+            }
+            if (!log_carriers() && !second) {
+                // Choose a short run-up that lands just inside the measured
+                // panels in a whole number of frames, including at low FPS.
+                const float step=impact_speed*dt;
+                const float gap=std::clamp(std::ceil(4.f/step)*step-0.12f,3.8f,10.6f);
+                if (launch_carriers(gap,now,2)) return;
+            }
+        } else logLine("MagnetoPress: lost a Hauler during approach, switching to locomotive collision");
+        // Immediately retire the two hidden colliders before switching
+        // the locomotives' own collision and physical squeeze back on.
+        ram_carrier::stop();
+        run.carriers=false;
+        ram(player,0.18f);
+    } else {
+        measure_speed();
+        measure_fronts(now);
+        sample_pair();
+        if (elapsed<arrive && !run.contacts) {
+            for (int i=0;i<2;++i) drive(i,player,impact_speed);
+            return;
+        }
+        if (!run.contacts) ram(player,0.18f);
+        else for (int i=0;i<2;++i) drive(i,player,impact_speed);
+    }
+    run.strike=now;
+    notify("strike");
+    if (!run.pass.number) {
+        char message[208];
+        std::snprintf(message,sizeof(message),
+            "MagnetoPress: direct locomotive launch, speed %.1f/%.1f m/s, measured motion %.1f/%.1f m/s, contacts %u/2",
+            run.peak[0],run.peak[1],run.measured_speed[0],run.measured_speed[1],
+            (run.contacts&1u)+(run.contacts>>1));
+        logLine(message);
+    }
+}
 void alternate_impact(Entity player) {
     // After a two-sided strike, brace one train and let the car itself
     // carry momentum into it. Lua owns car velocity, including the catch.
@@ -346,7 +508,12 @@ void alternate_impact(Entity player) {
     ENTITY::FREEZE_ENTITY_POSITION(run.engines[hitter],FALSE);
     PHYSICS::ACTIVATE_PHYSICS(run.engines[hitter]);
     drive(hitter,player,impact_speed);
-    if (run.contacts!=3 || !(run.braced & (1u<<brace))) return;
+    if (run.contacts!=3) return;
+    // Check the new brace transform. The previous tick's alignment can
+    // already be obsolete by the time the train is frozen.
+    run.braced&=~(1u<<brace);
+    sample(brace);
+    if (!(run.braced & (1u<<brace))) return;
     char packet[104];
     std::snprintf(packet,sizeof(packet),"\"%016llx,%016llx,%u,%.6f,%.6f\"",
                   run.target.a,run.target.b,run.passes,
@@ -406,28 +573,8 @@ void tick(ULONGLONG now) {
         }
         return;
     }
-    // The last ~10.7 m are a physical run-up. Never teleport a moving
-    // locomotive back to a nominal contact point after a real hit.
     if (!run.strike) {
-        if (run.rolling) {
-            measure_speed();
-            sample_pair();
-        }
-        if (elapsed<arrive && !run.contacts) {
-            if (!run.rolling) {
-                run.rolling=true;
-                ram(player,impact_speed*0.001f*static_cast<float>(arrive-elapsed));
-            } else {
-                for (int i=0;i<2;++i) drive(i,player,impact_speed);
-            }
-            return;
-        }
-        run.strike=now;
-        notify("strike");
-        // Low frame rates, a pole or an off-track constraint may have
-        // prevented one or both engines reaching the target.
-        if (!run.contacts) ram(player,0.18f);
-        else for (int i=0;i<2;++i) drive(i,player,impact_speed);
+        approach(player,now,elapsed,arrive);
         return;
     }
     const ULONGLONG contact_ms=now-run.strike;
@@ -437,12 +584,13 @@ void tick(ULONGLONG now) {
         const float deform=VEHICLE::_0x67DBA2EBEC606795(run.target);
         char message[340];
         std::snprintf(message,sizeof(message),
-            "MagnetoPress: rail nose contacts %u/2, closest %.2f/%.2f m, nose gap %.3f m, trains touched %s, approach %.1f/%.1f m/s, retries %u, kicks %u, held body %.3f -> %.3f, deformation %.4f -> %.4f",
+            "MagnetoPress: rail nose contacts %u/2, closest %.2f/%.2f m, nose gap %.3f m, trains touched %s, Hauler passes %u, Hauler contacts %u/2, retries %u, kicks %u, held body %.3f -> %.3f, deformation %.4f -> %.4f",
             (run.contacts&1u)+(run.contacts>>1),run.closest[0],run.closest[1],run.minimum_gap,
-            run.met ? "yes" : "no",run.peak[0],run.peak[1],run.passes,run.kicks,
+            run.met ? "yes" : "no",run.pass.number,(run.ram_contacts&1u)+(run.ram_contacts>>1),run.passes,run.kicks,
             run.health,health,run.deform,deform);
         logLine(message);
-        finish(run.contacts==3 ? (run.met ? "closed" : "hit") : (run.contacts ? "partial" : "miss"));
+        const unsigned hits=run.contacts|run.ram_contacts;
+        finish(hits==3 ? (run.met && run.contacts==3 ? "closed" : "hit") : (hits ? "partial" : "miss"));
         return;
     }
     if (contact_ms>=close_begin_ms) {
@@ -471,9 +619,14 @@ void tick(ULONGLONG now) {
     // Don't move a braced contact under the vehicle while Lua is giving
     // the target its one-frame impulse. Correct runaway engines promptly.
     const auto age=contact_ms-run.last_pass;
-    if (run.passes>=2 && age<90 &&
-        distance(ENTITY::GET_ENTITY_COORDS(run.engines[0],TRUE),position(0,0))<1.8f &&
-        distance(ENTITY::GET_ENTITY_COORDS(run.engines[1],TRUE),position(1,0))<1.8f) return;
+    if (run.fixed>=0 && age<brace_ms) {
+        const int hitter=1-run.fixed;
+        if (distance(ENTITY::GET_ENTITY_COORDS(run.engines[hitter],TRUE),position(hitter,0))>1.8f) {
+            place(hitter,0.1f);
+            drive(hitter,player,0);
+        }
+        return;
+    }
     release_brace();
     const float fraction=static_cast<float>(contact_ms)/close_begin_ms;
     for (int i=0;i<2;++i) {
